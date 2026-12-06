@@ -1,0 +1,24 @@
+# 构建产物
+build/
+bench_out/
+
+# 运行产出
+captures/
+*.log
+
+# 本地测试素材
+video/
+
+# 本地临时/截图
+.remote_check/
+live_*.png
+live_*.jpg
+vision_*.jpg
+*.b64
+
+# Python
+__pycache__/
+*.pyc
+
+# 系统/驱动残留
+NVIDIA Corporation/
