@@ -1,0 +1,184 @@
+# 绿灯 YOLO 集成说明（green_light_v1）
+
+本仓库在原有「OpenCV 绿色阈值检测 + 装甲板 YOLO」之上，新增了一条**绿灯 YOLO 分支**，
+两条分支融合后输出引导灯中心给 `yaw_solver`。
+
+## 一、它到底怎么工作
+
+```
+相机帧 ──┬─→ OpenCV HSV 绿灯检测（每帧，~13 ms） ──┐
+         │                                          ├─→ 融合裁决 ─→ 框内 HSV 质心精修 ─→ yaw_solver
+         └─→ 绿灯 YOLO（事件驱动 + 动态 ROI） ─────┘
+```
+
+### 1. 触发：平时不跑，可疑时才跑
+
+| 条件 | 行为 |
+|---|---|
+| 帧号 % `infer_every_n_frames` != 0 | 不推理，沿用上次结果 |
+| `trigger: on_uncertain` 且 HSV 有结果且 `score >= uncertain_score` | 不推理（HSV 很稳） |
+| HSV 无结果 / 分数低 / 到达间隔帧 | 推理一次 |
+
+默认 `infer_every_n_frames: 3`、`uncertain_score: 0.55`。
+
+### 2. ROI：动态跟随，「电子变焦」
+
+ROI 边长按灯盘像素尺寸反算，让网络输入里的目标始终约为 `target_object_px`（默认 30 px）：
+
+```
+ROI 边长 = 灯盘像素边长 × 1440 / target_object_px × (1 + pad_ratio)
+```
+
+- 24 m 灯盘 ~10 px → ROI ≈ 600 px（含 25% 留边），放大 2.4 倍，灯在输入里 ~24 px
+- 15 m 灯盘 ~20 px → ROI ≈ 1200 px
+- 近景 60 px → ROI 触顶 1440 px（等于全图，不再放大）
+- 近景 60 px → ROI 1440 px（等于全图）
+
+冷启动无灯时用静态 ROI（默认 `y=360, h=720`，画面下半部）；连续漏检
+`reset_after_misses` 帧后退回静态 ROI 重找，期间每次外扩 `expand_factor` 倍。
+
+> 为什么不让 ROI 越小越好：模型是在原生尺度上训练的（灯 8~30 px）。放大过头会让目标
+> 变成 80 px，跑出训练分布，召回反而下降。`target_object_px` 就是这条红线。
+
+### 3. 融合：YOLO 管「是不是灯」，OpenCV 管「灯心在哪」
+
+| 规则 | 条件 | 结果 |
+|---|---|---|
+| R1 | 两路都命中（中心距 ≤ max(40 px, 2×灯盘)） | 标 `source=hybrid`，坐标用**框内 HSV 质心** |
+| R2 | 只有 YOLO 命中且 `score >= add_conf` | 标 `source=yolo`，坐标用框中心（再用质心精修） |
+| R3 | YOLO 跑了、该处无框、HSV 自身分数 < `reject_score` | 丢弃（默认**关闭**，怕误杀真灯） |
+| R4 | 只有 HSV 命中 | 保留（模型漏检不等于目标为假） |
+
+单帧最多输出 5 个候选，按 score 降序，`lights[0]` 为主目标。
+
+## 二、配置（config/detector.yaml）
+
+```yaml
+guide_light_yolo:
+  enabled: true
+  model_path: "assets/green_light.xml"
+  device: "CPU"              # 核显可用时改 "GPU" / "AUTO"
+  infer_every_n_frames: 3
+  trigger: "on_uncertain"
+  roi:
+    enabled: true
+    mode: "dynamic"
+    target_object_px: 30
+  fuse:
+    add_conf: 0.50
+    refine_center: true
+```
+
+把 `enabled` 改成 `false` 即完全回到原来的纯 OpenCV 行为，零副作用。
+
+## 三、部署步骤（NUC）
+
+```bash
+# 1) 解包
+tar -xzf dart_vision_green_v1.tar.gz && cd dart_vision_green_v1
+
+# 2) 编译（自动找 /opt/intel/openvino*）
+bash scripts/build_on_nuc.sh
+
+# 3) 自检：启动横幅应显示 GreenYOLO: ON
+./build/dart_vision --no-gui --video video/video_20261130_201016.mp4
+
+# 4) 实机
+./build/dart_vision
+```
+
+### 若启动显示 `GreenYOLO: ENABLED but model NOT ready`
+
+IR 版本与 NUC 的 OpenVINO 不匹配（新运行时能读旧 IR，旧运行时读不了新 IR）。在 NUC 上重导一次：
+
+```bash
+python3 -m pip install --user openvino
+python3 scripts/export_ir.py --onnx assets/green_light.onnx --out assets/
+```
+
+## 四、调参指南（按现象对号入座）
+
+| 现象 | 调什么 |
+|---|---|
+| 远距漏检 | 调大 `target_object_px`（40~60，让 ROI 更小、放大更多），或 `decode.min_confidence` 降到 0.25 |
+| 误检绿色海报 | `fuse.reject_unconfirmed: true` + `reject_score: 0.30` |
+| 主循环掉帧 | `infer_every_n_frames` 提到 5，或 `roi.mode: "static"` |
+| 丢灯后找不回来 | 调大 `reset_after_misses` 或 `expand_factor` |
+| 中心抖动 | 调大 `fuse.refine_center` 的 `refine_min_val`（滤掉暗弱绿斑） |
+
+## 五、代码位置
+
+| 文件 | 作用 |
+|---|---|
+| `include/dart_vision/green_light_yolo.hpp` | 配置结构 + 接口 |
+| `src/green_light_yolo.cpp` | ROI 计算、事件触发、融合、框内质心精修 |
+| `src/main.cpp` | 构造绿灯 YOLO、逐帧调用 `detect` + `fuse` |
+| `include/dart_vision/types.hpp` | `LightSource`（hsv/yolo/hybrid）、`yolo_score` |
+| `tools/yolo_probe.cpp` | 单独跑模型、看输出与耗时（已有工具） |
+
+## 六、已知限制
+
+- 模型训练域是**低曝光暗光**（V≈25）。白天/强光下未验证，可能失效。
+- 24 m 处灯盘仅 8~13 px，是漏检主要来源。
+- 本仓库在本机（Windows）未编译；编译验证需在 NUC 上进行。
+
+## 七、素材录制（为下一轮训练采集）
+
+### 两个键，别按错
+
+| 键 | 作用 | 产物 |
+|---|---|---|
+| `r` | 旧行为：纯 mp4 录像 | `captures/record_*.mp4` |
+| `R` | **数据集场次**（本节） | `captures/<时间戳>_<tag>/` 一整套 |
+
+启动时带标签，方便事后分清距离/条件：
+
+```bash
+./build/dart_vision --tag 15m
+```
+
+### 场次目录结构
+
+```
+captures/20261217_143210_15m/
+  video.mp4      720×540 @27.5fps 的现场录像（隔帧取 + 降采样，供回看）
+  frames/*.jpg   每 3 帧抽一张原图（**只在检测到灯时抽**）
+  mine/*.jpg     自动筛出的可疑帧 ← 优先标注这批
+  index.jsonl    每帧双路结果 + 耗时 + 曝光
+  session.json   场次元信息与统计
+```
+
+**帧率必须配对**：`record.video.fps` 要和相机实际帧率一致（现在 18000 µs 曝光 ≈ 55 fps）。
+不一致的话，mp4 播放会变快/变慢，累计时长口径也会跟着错。
+
+**体积实测估算**（720×540、隔帧取、55 fps → 写入 27.5 fps）：
+约 12~20 MB/分钟 → 30 分钟 ≈ **400~600 MB**，加挖矿帧与抽帧仍在 2.5 GB 上限内。
+
+`mine/` 的五类触发：两路结论不一致（`yolo_only` / `hsv_only`）、YOLO 置信灰区
+0.2~0.5（`gray`）、连续漏检 ≥3 帧（`miss`）、中心帧间跳变 >10 px（`jump`）、
+每 15 s 随机一张负样本（`random`）。同类事件 0.5 s 内只存一张。
+
+### 累计 30 分钟额度（重点）
+
+`record.limits.max_total_minutes: 30`——**跨场次、跨进程累计**，记在
+`captures/.record_budget_seconds`。到上限后按 `R` 会直接提示：
+
+```
+[Recorder] 【已达累计上限】已录 30.0 / 30.0 分钟，本次不开始录制。
+           清零后重来：删除 captures/.record_budget_seconds，或以 --reset-budget 启动。
+```
+
+启动横幅也会显示当前额度：
+
+```
+RecBudget: 12.4 / 30 min
+```
+
+清零：`./build/dart_vision --reset-budget`（或者直接删那个文件）。
+
+### 录完怎么用
+
+```bash
+python3 semi_auto_label_dark.py --images captures/20261217_143210_15m/mine
+# 人工复核后与老数据混合：新 35% + 老 65%，lr 0.0015，20 轮
+```

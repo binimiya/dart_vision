@@ -1,0 +1,423 @@
+#include "dart_vision/green_light_yolo.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <utility>
+
+#include <opencv2/imgproc.hpp>
+#include <yaml-cpp/yaml.h>
+
+#include "dart_vision/yolo_engine.hpp"
+
+namespace dart_vision
+{
+namespace
+{
+
+// 融合时 HSV 候选与 YOLO 框的关联半径（取几何下限与「2 倍灯盘」的较大者）
+constexpr float kAssocMinRadiusPx = 40.0f;
+constexpr float kAssocSideGain = 2.0f;
+
+int box_side_int(const cv::Rect & b) { return std::max(b.width, b.height); }
+
+cv::Rect clip_rect(const cv::Rect & r, const cv::Size & size)
+{
+  if (size.width <= 0 || size.height <= 0) return cv::Rect();
+  const cv::Rect frame_rect(0, 0, size.width, size.height);
+  return r & frame_rect;
+}
+
+// 把 float 框转成整数框并夹到图像内
+cv::Rect to_int_rect(const cv::Rect2f & b, const cv::Size & size)
+{
+  const int x = static_cast<int>(std::lround(b.x));
+  const int y = static_cast<int>(std::lround(b.y));
+  const int w = static_cast<int>(std::lround(b.width));
+  const int h = static_cast<int>(std::lround(b.height));
+  return clip_rect(cv::Rect(x, y, std::max(1, w), std::max(1, h)), size);
+}
+
+// 框内亚像素质心：与 GuideLightDetector 的绿色判据同源，但只在框内算，抗干扰
+std::optional<cv::Point2f> refine_center_in_box(
+  const cv::Mat & bgr, const cv::Rect & box, int green_diff, int min_val)
+{
+  if (bgr.empty()) return std::nullopt;
+  const cv::Rect roi = clip_rect(box, bgr.size());
+  if (roi.width < 3 || roi.height < 3) return std::nullopt;
+
+  const cv::Mat patch = bgr(roi);
+  std::vector<cv::Mat> channels;
+  cv::split(patch, channels);  // B, G, R
+  const cv::Mat & b = channels[0];
+  const cv::Mat & g = channels[1];
+  const cv::Mat & r = channels[2];
+
+  cv::Mat rb;
+  cv::max(r, b, rb);
+  cv::Mat diff;
+  cv::subtract(g, rb, diff);  // 8U 饱和：G <= max(R,B) 时为 0
+
+  cv::Mat mask_diff;
+  cv::threshold(diff, mask_diff, green_diff, 255, cv::THRESH_BINARY);
+  cv::Mat mask_val;
+  cv::threshold(g, mask_val, min_val, 255, cv::THRESH_BINARY);
+  cv::Mat mask;
+  cv::bitwise_and(mask_diff, mask_val, mask);
+
+  const cv::Moments m = cv::moments(mask, true);
+  if (m.m00 < 3.0) return std::nullopt;
+
+  return cv::Point2f(
+    static_cast<float>(m.m10 / m.m00) + static_cast<float>(roi.x),
+    static_cast<float>(m.m01 / m.m00) + static_cast<float>(roi.y));
+}
+
+}  // namespace
+
+struct GreenLightYolo::Impl
+{
+  GreenLightYoloConfig cfg;
+  std::unique_ptr<YoloEngine> engine;
+  bool ready = false;
+
+  cv::Rect last_roi;                       // 原图坐标，空表示全图
+  std::vector<RawDetection> last_dets;     // 缓存上一帧推理结果
+  int miss_streak = 0;
+};
+
+GreenLightYoloConfig GreenLightYolo::load(const std::string & detector_yaml_path)
+{
+  GreenLightYoloConfig cfg;
+  YAML::Node root;
+  try {
+    root = YAML::LoadFile(detector_yaml_path);
+  } catch (const std::exception & e) {
+    std::cerr << "[GreenLightYolo] 读取配置失败，使用默认值（关闭）: " << e.what() << std::endl;
+    cfg.enabled = false;
+    return cfg;
+  }
+
+  const auto node = root["guide_light_yolo"];
+  if (!node) return cfg;  // 没有该段 → 保持默认（关闭），完全不影响原有流程
+
+  if (node["enabled"]) cfg.enabled = node["enabled"].as<bool>();
+  if (node["model_path"]) cfg.model_path = node["model_path"].as<std::string>();
+  if (node["device"]) cfg.device = node["device"].as<std::string>();
+  if (node["infer_threads"]) cfg.infer_threads = node["infer_threads"].as<int>();
+  if (node["bind_big_cores"]) cfg.bind_big_cores = node["bind_big_cores"].as<bool>();
+  if (node["infer_every_n_frames"]) cfg.infer_every_n_frames = node["infer_every_n_frames"].as<int>();
+  if (node["trigger"]) cfg.trigger = node["trigger"].as<std::string>();
+  if (node["uncertain_score"]) cfg.uncertain_score = node["uncertain_score"].as<double>();
+
+  if (const auto pre = node["preprocess"]) {
+    if (pre["letterbox"]) cfg.letterbox = pre["letterbox"].as<std::string>();
+    if (pre["pad_value"]) cfg.pad_value = pre["pad_value"].as<int>();
+  }
+
+  if (const auto dec = node["decode"]) {
+    if (dec["min_confidence"]) cfg.min_confidence = dec["min_confidence"].as<float>();
+    if (dec["nms_threshold"]) cfg.nms_threshold = dec["nms_threshold"].as<float>();
+    if (dec["nms"]) cfg.nms = dec["nms"].as<std::string>();
+  }
+
+  if (const auto roi = node["roi"]) {
+    if (roi["enabled"]) cfg.roi_enabled = roi["enabled"].as<bool>();
+    if (roi["mode"]) cfg.roi_mode = roi["mode"].as<std::string>();
+    if (roi["target_object_px"]) cfg.target_object_px = roi["target_object_px"].as<double>();
+    if (roi["min_side"]) cfg.min_side = roi["min_side"].as<int>();
+    if (roi["max_side"]) cfg.max_side = roi["max_side"].as<int>();
+    if (roi["pad_ratio"]) cfg.pad_ratio = roi["pad_ratio"].as<double>();
+    if (roi["expand_factor"]) cfg.expand_factor = roi["expand_factor"].as<double>();
+    if (roi["reset_after_misses"]) cfg.reset_after_misses = roi["reset_after_misses"].as<int>();
+    if (roi["static_x"]) cfg.static_roi.x = roi["static_x"].as<int>();
+    if (roi["static_y"]) cfg.static_roi.y = roi["static_y"].as<int>();
+    if (roi["static_w"]) cfg.static_roi.width = roi["static_w"].as<int>();
+    if (roi["static_h"]) cfg.static_roi.height = roi["static_h"].as<int>();
+  }
+
+  if (const auto fus = node["fuse"]) {
+    if (fus["add_conf"]) cfg.add_conf = fus["add_conf"].as<float>();
+    if (fus["allow_yolo_only"]) cfg.allow_yolo_only = fus["allow_yolo_only"].as<bool>();
+    if (fus["reject_unconfirmed"]) cfg.reject_unconfirmed = fus["reject_unconfirmed"].as<bool>();
+    if (fus["reject_score"]) cfg.reject_score = fus["reject_score"].as<double>();
+    if (fus["refine_center"]) cfg.refine_center = fus["refine_center"].as<bool>();
+    if (fus["refine_green_diff"]) cfg.refine_green_diff = fus["refine_green_diff"].as<int>();
+    if (fus["refine_min_val"]) cfg.refine_min_val = fus["refine_min_val"].as<int>();
+  }
+
+  // 归一化 + 兜底
+  cfg.infer_every_n_frames = std::max(1, cfg.infer_every_n_frames);
+  cfg.infer_threads = std::max(0, cfg.infer_threads);
+  cfg.min_confidence = std::clamp(cfg.min_confidence, 0.0f, 1.0f);
+  cfg.nms_threshold = std::clamp(cfg.nms_threshold, 0.0f, 1.0f);
+  cfg.add_conf = std::clamp(cfg.add_conf, 0.0f, 1.0f);
+  cfg.uncertain_score = std::clamp(cfg.uncertain_score, 0.0, 1.0);
+  cfg.target_object_px = std::max(4.0, cfg.target_object_px);
+  cfg.pad_ratio = std::clamp(cfg.pad_ratio, 0.0, 2.0);
+  cfg.expand_factor = std::clamp(cfg.expand_factor, 1.0, 4.0);
+  cfg.reset_after_misses = std::max(1, cfg.reset_after_misses);
+  cfg.min_side = std::max(64, cfg.min_side);
+  cfg.max_side = std::max(cfg.min_side, cfg.max_side);
+  cfg.letterbox = (cfg.letterbox == "top_left") ? "top_left" : "center";
+  cfg.nms = (cfg.nms == "none" || cfg.nms == "classwise") ? cfg.nms : "auto";
+  cfg.trigger = (cfg.trigger == "always") ? "always" : "on_uncertain";
+  cfg.roi_mode = (cfg.roi_mode == "static") ? "static" : "dynamic";
+  cfg.reject_score = std::clamp(cfg.reject_score, 0.0, 1.0);
+
+  return cfg;
+}
+
+GreenLightYolo::GreenLightYolo(const std::string & detector_yaml_path)
+: GreenLightYolo(GreenLightYolo::load(detector_yaml_path))
+{
+}
+
+GreenLightYolo::GreenLightYolo(const GreenLightYoloConfig & cfg)
+: impl_(std::make_unique<Impl>())
+{
+  impl_->cfg = cfg;
+  if (!cfg.enabled) return;
+
+  YoloEngineConfig engine_cfg;
+  engine_cfg.model_path = cfg.model_path;
+  engine_cfg.device = cfg.device;
+  engine_cfg.infer_threads = cfg.infer_threads;
+  engine_cfg.bind_big_cores = cfg.bind_big_cores;
+  engine_cfg.letterbox = cfg.letterbox;
+  engine_cfg.pad_value = cfg.pad_value;
+  engine_cfg.min_confidence = cfg.min_confidence;
+  engine_cfg.nms_threshold = cfg.nms_threshold;
+  engine_cfg.nms = cfg.nms;
+  engine_cfg.roi_enabled = false;  // ROI 由本模块逐帧计算后显式传入
+
+  try {
+    impl_->engine = std::make_unique<YoloEngine>(engine_cfg);
+  } catch (const std::exception & e) {
+    std::cerr << "[GreenLightYolo] 引擎初始化失败: " << e.what() << std::endl;
+    impl_->ready = false;
+    return;
+  }
+
+  impl_->ready = impl_->engine && impl_->engine->ready();
+  if (!impl_->ready) {
+    std::cerr << "[GreenLightYolo] 模型未就绪: " << cfg.model_path
+              << "（检查 OpenVINO 是否安装、IR 版本是否匹配）" << std::endl;
+    return;
+  }
+
+  const auto & info = impl_->engine->info();
+  std::cout << "[GreenLightYolo] model=" << cfg.model_path
+            << " input=" << info.input_w << "x" << info.input_h
+            << " layout=" << info.output_layout
+            << " trigger=" << cfg.trigger
+            << " every=" << cfg.infer_every_n_frames
+            << " conf=" << cfg.min_confidence
+            << " roi=" << (cfg.roi_enabled ? cfg.roi_mode : std::string("off"))
+            << " target_px=" << cfg.target_object_px
+            << std::endl;
+}
+
+GreenLightYolo::~GreenLightYolo() = default;
+
+bool GreenLightYolo::enabled() const { return impl_ && impl_->cfg.enabled; }
+
+bool GreenLightYolo::ready() const { return impl_ && impl_->ready; }
+
+const GreenLightYoloConfig & GreenLightYolo::config() const
+{
+  static const GreenLightYoloConfig kDefault{};
+  return impl_ ? impl_->cfg : kDefault;
+}
+
+GreenLightYoloResult GreenLightYolo::detect(
+  const cv::Mat & bgr,
+  const std::optional<GuideLightDetection> & hsv_primary,
+  uint64_t frame_id)
+{
+  GreenLightYoloResult out;
+  if (!impl_ || !impl_->cfg.enabled) return out;
+
+  out.ready = impl_->ready;
+  if (!impl_->ready || !impl_->engine || bgr.empty()) return out;
+
+  Impl & s = *impl_;
+  const auto & cfg = s.cfg;
+
+  // 1) 频率门控
+  const int n = std::max(1, cfg.infer_every_n_frames);
+  bool wanted = (n <= 1) || (frame_id % static_cast<uint64_t>(n) == 0U);
+
+  // 2) 事件门控：HSV 稳的时候不花算力
+  if (wanted && cfg.trigger == "on_uncertain") {
+    const bool uncertain = (!hsv_primary) || (hsv_primary->score < cfg.uncertain_score);
+    wanted = wanted && uncertain;
+  }
+
+  if (!wanted) {
+    out.ran = false;
+    out.roi = s.last_roi;
+    out.detections = s.last_dets;  // 复用上一次结果，供融合判断「该处确实没有灯」
+    out.misses = s.miss_streak;
+    return out;
+  }
+
+  // 3) 计算 ROI：跟踪中按灯盘尺寸反算，冷启动/丢失用静态区域
+  cv::Rect roi;
+  if (cfg.roi_enabled) {
+    if (cfg.roi_mode != "dynamic" || !hsv_primary) {
+      roi = clip_rect(cfg.static_roi, bgr.size());
+    } else {
+      const double side_px = static_cast<double>(
+        std::max(hsv_primary->bbox.width, hsv_primary->bbox.height));
+      double want = side_px * 1440.0 / cfg.target_object_px * (1.0 + cfg.pad_ratio);
+      const int extra = std::min(s.miss_streak, 3);
+      want *= std::pow(cfg.expand_factor, extra);
+      want = std::clamp(want, static_cast<double>(cfg.min_side), static_cast<double>(cfg.max_side));
+      const double half = want * 0.5;
+      roi = cv::Rect(
+        static_cast<int>(std::lround(hsv_primary->center.x - half)),
+        static_cast<int>(std::lround(hsv_primary->center.y - half)),
+        static_cast<int>(std::lround(want)),
+        static_cast<int>(std::lround(want)));
+      roi = clip_rect(roi, bgr.size());
+    }
+    // 模型输入小于 ROI 时，放大 ROI 只会带来无意义的插值，这里不额外处理
+    const int min_input = std::min(
+      impl_->engine->info().input_w, impl_->engine->info().input_h);
+    if (min_input > 0 && box_side_int(roi) > 0) {
+      // ROI 过小（< 1/8 输入）时给个下限，避免极端插值放大
+      const int floor_side = std::max(32, min_input / 8);
+      if (box_side_int(roi) < floor_side) {
+        const double half = floor_side * 0.5;
+        roi = clip_rect(cv::Rect(
+          static_cast<int>(std::lround(roi.x + roi.width * 0.5 - half)),
+          static_cast<int>(std::lround(roi.y + roi.height * 0.5 - half)),
+          floor_side, floor_side), bgr.size());
+      }
+    }
+  }
+
+  // 4) 推理
+  const auto t0 = Clock::now();
+  std::vector<RawDetection> dets = impl_->engine->infer(bgr, roi);
+  const auto t1 = Clock::now();
+
+  out.ready = true;
+  out.ran = true;
+  out.roi = roi;
+  out.infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  out.detections = std::move(dets);
+
+  // 5) 丢失处理：连续漏检到阈值就退回静态/全域搜索
+  if (out.detections.empty()) {
+    ++s.miss_streak;
+    if (s.miss_streak >= cfg.reset_after_misses) {
+      s.last_roi = cv::Rect();
+    } else {
+      s.last_roi = roi;
+    }
+  } else {
+    s.miss_streak = 0;
+    s.last_roi = roi;
+  }
+  out.misses = s.miss_streak;
+  s.last_dets = out.detections;
+  return out;
+}
+
+std::vector<GuideLightDetection> GreenLightYolo::fuse(
+  const cv::Mat & bgr,
+  std::vector<GuideLightDetection> hsv,
+  const GreenLightYoloResult & yolo_result)
+{
+  if (!impl_ || !impl_->cfg.enabled || !yolo_result.ready) return hsv;
+
+  const auto & cfg = impl_->cfg;
+  const auto & dets = yolo_result.detections;
+  std::vector<bool> consumed(dets.size(), false);
+  std::vector<GuideLightDetection> fused;
+  fused.reserve(hsv.size() + dets.size());
+
+  // R1/R3：逐条 HSV 结果找最近的 YOLO 框
+  for (auto & light : hsv) {
+    int best = -1;
+    float best_dist = std::numeric_limits<float>::max();
+    const float radius = std::max(
+      kAssocMinRadiusPx,
+      static_cast<float>(kAssocSideGain * std::max(light.bbox.width, light.bbox.height)));
+
+    if (yolo_result.ran) {
+      for (size_t i = 0; i < dets.size(); ++i) {
+        const auto & d = dets[i];
+        const cv::Point2f c(d.box.x + d.box.width * 0.5f, d.box.y + d.box.height * 0.5f);
+        const float dist = static_cast<float>(cv::norm(c - light.center));
+        if (dist <= radius && dist < best_dist) {
+          best_dist = dist;
+          best = static_cast<int>(i);
+        }
+      }
+    }
+
+    if (best >= 0) {
+      consumed[static_cast<size_t>(best)] = true;
+      const auto & d = dets[static_cast<size_t>(best)];
+      light.yolo_score = d.score;
+      if (d.score >= cfg.add_conf) {
+        // R1：两路互认 → 用 YOLO 定范围，用 HSV 质心定坐标
+        light.source = LightSource::Hybrid;
+        light.score = std::max(light.score, static_cast<double>(d.score));
+        if (cfg.refine_center) {
+          const cv::Rect box = to_int_rect(d.box, bgr.size());
+          if (const auto refined =
+                refine_center_in_box(bgr, box, cfg.refine_green_diff, cfg.refine_min_val)) {
+            light.center = *refined;
+          }
+        }
+      }
+      fused.push_back(std::move(light));
+      continue;
+    }
+
+    // R3：YOLO 跑了、该处没有任何框、且 HSV 自己分数也低 → 判为干扰（默认关闭）
+    if (yolo_result.ran && cfg.reject_unconfirmed && light.score < cfg.reject_score) {
+      continue;
+    }
+    fused.push_back(std::move(light));
+  }
+
+  // R2：HSV 没找到但 YOLO 找到了（过曝/偏色导致 HSV 丢灯时的兜底）
+  if (cfg.allow_yolo_only && yolo_result.ran) {
+    for (size_t i = 0; i < dets.size(); ++i) {
+      if (consumed[i]) continue;
+      const auto & d = dets[i];
+      if (d.score < cfg.add_conf) continue;
+
+      GuideLightDetection light;
+      light.bbox = to_int_rect(d.box, bgr.size());
+      light.center = cv::Point2f(
+        d.box.x + d.box.width * 0.5f, d.box.y + d.box.height * 0.5f);
+      light.area = static_cast<double>(light.bbox.area());
+      light.score = static_cast<double>(d.score);
+      light.source = LightSource::Yolo;
+      light.yolo_score = d.score;
+      if (cfg.refine_center) {
+        if (const auto refined =
+              refine_center_in_box(bgr, light.bbox, cfg.refine_green_diff, cfg.refine_min_val)) {
+          light.center = *refined;
+        }
+      }
+      fused.push_back(std::move(light));
+    }
+  }
+
+  std::sort(fused.begin(), fused.end(),
+    [](const GuideLightDetection & a, const GuideLightDetection & b) { return a.score > b.score; });
+
+  // 单帧最多输出 5 个候选，防止异常帧淹没下游
+  if (fused.size() > 5) fused.resize(5);
+  return fused;
+}
+
+}  // namespace dart_vision

@@ -1,5 +1,6 @@
 #include "dart_vision/visualizer.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -39,6 +40,41 @@ std::string fmt_signed(double v, int precision = 3)
   std::ostringstream oss;
   oss << std::showpos << std::fixed << std::setprecision(precision) << v;
   return oss.str();
+}
+
+// 虚线矩形：用于标出绿灯 YOLO 本帧实际推理的 ROI
+void draw_dashed_rect(
+  cv::Mat & img, const cv::Rect & r, const cv::Scalar & color, int thickness = 1, int dash = 10)
+{
+  const int x2 = r.x + r.width - 1;
+  const int y2 = r.y + r.height - 1;
+  for (int x = r.x; x < x2; x += dash * 2) {
+    cv::line(img, cv::Point(x, r.y), cv::Point(std::min(x + dash, x2), r.y), color, thickness);
+    cv::line(img, cv::Point(x, y2), cv::Point(std::min(x + dash, x2), y2), color, thickness);
+  }
+  for (int y = r.y; y < y2; y += dash * 2) {
+    cv::line(img, cv::Point(r.x, y), cv::Point(r.x, std::min(y + dash, y2)), color, thickness);
+    cv::line(img, cv::Point(x2, y), cv::Point(x2, std::min(y + dash, y2)), color, thickness);
+  }
+}
+
+// 光源标签：只用 ASCII，Hershey 字体不支持中文与「·」
+const char * light_source_tag(LightSource s)
+{
+  switch (s) {
+    case LightSource::Yolo: return "green Y";
+    case LightSource::Hybrid: return "green HY";
+    default: return "green H";
+  }
+}
+
+cv::Scalar light_source_color(LightSource s)
+{
+  switch (s) {
+    case LightSource::Yolo: return cv::Scalar(0, 165, 255);   // 橙：只有 YOLO 认出来
+    case LightSource::Hybrid: return cv::Scalar(255, 230, 0); // 青：两路互认（最可信）
+    default: return cv::Scalar(0, 220, 80);                   // 绿：只有 OpenCV
+  }
 }
 
 }  // namespace
@@ -126,11 +162,12 @@ cv::Mat Visualizer::render(
   cv::line(canvas, cv::Point(cx, cy - 24), cv::Point(cx, cy + 24), cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
   cv::circle(canvas, cv::Point(cx, cy), 4, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
 
-  // 2. 绘制引导灯检测结果（绿色/青色系）
+  // 2. 绘制引导灯检测结果（框色区分主次，文字颜色区分来源：H=OpenCV / Y=YOLO / HY=互认）
   for (size_t i = 0; i < out.lights.size(); ++i) {
     const auto & l = out.lights[i];
     const bool is_primary = (i == 0);
     const cv::Scalar color = is_primary ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 160, 0);
+    const cv::Scalar tag_col = light_source_color(l.source);
     const int thickness = is_primary ? 2 : 1;
 
     cv::rectangle(canvas, l.bbox, color, thickness);
@@ -144,9 +181,24 @@ cv::Mat Visualizer::render(
         color, 2, cv::LINE_AA);
     }
 
-    std::string label = "green";
+    std::ostringstream tag;
+    tag << light_source_tag(l.source);
+    if (l.yolo_score > 0.0f) tag << " " << std::fixed << std::setprecision(2) << l.yolo_score;
     cv::Point text_pos(l.bbox.x, std::max(24, l.bbox.y - 8));
-    cv::putText(canvas, label, text_pos, cv::FONT_HERSHEY_SIMPLEX, 0.65, color, 2, cv::LINE_AA);
+    cv::putText(canvas, tag.str(), text_pos, cv::FONT_HERSHEY_SIMPLEX, 0.65, tag_col, 2, cv::LINE_AA);
+  }
+
+  // 2b. 绿灯 YOLO 本帧实际推理的 ROI（虚线紫框），用于确认动态 ROI 是否真的在缩
+  if (out.green_yolo_roi.width > 0 && out.green_yolo_roi.height > 0) {
+    const cv::Rect & roi = out.green_yolo_roi;
+    const bool full = (roi.x == 0 && roi.y == 0 && roi.width == canvas.cols && roi.height == canvas.rows);
+    if (!full) {
+      draw_dashed_rect(canvas, roi, cv::Scalar(255, 0, 255), 1, 12);
+      std::ostringstream rtag;
+      rtag << "YOLO ROI " << std::max(roi.width, roi.height) << "px";
+      cv::putText(canvas, rtag.str(), cv::Point(roi.x + 4, std::min(canvas.rows - 8, roi.y + roi.height - 6)),
+                  cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 0, 255), 1, cv::LINE_AA);
+    }
   }
 
   // 3. 绿引导灯锚定的装甲板 ROI（仅门控与可视化，不裁剪推理输入）
@@ -193,7 +245,7 @@ cv::Mat Visualizer::render(
   }
 
   // 4. 顶部半透明 HUD 信息栏（清晰区分两类目标的实时 Yaw 差值）
-  const int hud_h = 112;
+  const int hud_h = 148;
   cv::Mat roi = canvas(cv::Rect(0, 0, canvas.cols, std::min(hud_h, canvas.rows)));
   cv::Mat dark_bg(roi.size(), roi.type(), cv::Scalar(20, 20, 20));
   cv::addWeighted(roi, 0.45, dark_bg, 0.55, 0.0, roi);
@@ -235,10 +287,22 @@ cv::Mat Visualizer::render(
   }
   cv::putText(canvas, armor_line, cv::Point(16, 94), cv::FONT_HERSHEY_SIMPLEX, 0.72, armor_col, 2, cv::LINE_AA);
 
+  // HUD 第四行：绿灯 YOLO 本帧状态（是否推理、耗时、ROI 边长）
+  std::ostringstream gyoss;
+  gyoss << "GreenYOLO : " << (out.green_yolo_ran ? "RUN " : "idle")
+        << "  " << std::fixed << std::setprecision(1) << out.green_yolo_ms << " ms";
+  if (out.green_yolo_roi.width > 0 && out.green_yolo_roi.height > 0) {
+    gyoss << "  roi=" << std::max(out.green_yolo_roi.width, out.green_yolo_roi.height) << "px";
+  } else {
+    gyoss << "  roi=full";
+  }
+  cv::putText(canvas, gyoss.str(), cv::Point(16, 126), cv::FONT_HERSHEY_SIMPLEX, 0.66,
+              out.green_yolo_ran ? cv::Scalar(255, 120, 255) : cv::Scalar(150, 150, 150), 2, cv::LINE_AA);
+
   // 底部快捷键提示
   cv::putText(
     canvas,
-    "[q]Quit  [s]Save  [r]Record  [m]LightMask  [Up]/[Down]Exp  [Space]Pause",
+    "[q]Quit  [s]Save  [r]Rec  [R]Dataset  [m]LightMask  [Up]/[Down]Exp  [Space]Pause",
     cv::Point(16, canvas.rows - 14),
     cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(210, 210, 210), 1, cv::LINE_AA);
 

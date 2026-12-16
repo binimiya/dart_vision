@@ -1,17 +1,23 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cmath>
 #include <csignal>
+#include <iomanip>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <string>
 
 #include <opencv2/core.hpp>
 #include <opencv2/highgui.hpp>
+#include <yaml-cpp/yaml.h>
 
 #include "dart_vision/armor_detector.hpp"
 #include "dart_vision/camera_source.hpp"
+#include "dart_vision/capture_recorder.hpp"
+#include "dart_vision/green_light_yolo.hpp"
 #include "dart_vision/guide_light_detector.hpp"
 #include "dart_vision/types.hpp"
 #include "dart_vision/visualizer.hpp"
@@ -74,6 +80,8 @@ void print_usage(const char * prog)
     << "  --video <path>            使用本地视频文件替代海康相机\n"
     << "  --image <path>            使用单张图片循环测试替代海康相机\n"
     << "  --no-gui                  关闭 OpenCV 窗口，仅终端实时输出 Yaw 差值\n"
+    << "  --tag <name>              素材录制场次标签（如 15m / 24m / night），进目录名\n"
+    << "  --reset-budget            清零素材录制的累计时长额度（到上限后用）\n"
     << "  -h, --help                显示帮助\n";
 }
 }  // namespace
@@ -87,7 +95,9 @@ int main(int argc, char ** argv)
   std::string detector_yaml = "config/detector.yaml";
   std::string override_source;
   std::string override_path;
+  std::string session_tag;
   bool force_no_gui = false;
+  bool reset_budget = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -106,6 +116,10 @@ int main(int argc, char ** argv)
       override_path = argv[++i];
     } else if (arg == "--no-gui") {
       force_no_gui = true;
+    } else if (arg == "--tag" && i + 1 < argc) {
+      session_tag = argv[++i];
+    } else if (arg == "--reset-budget") {
+      reset_budget = true;
     } else {
       std::cerr << "Unknown argument: " << arg << std::endl;
       print_usage(argv[0]);
@@ -125,9 +139,31 @@ int main(int argc, char ** argv)
 
     auto camera = dart_vision::create_camera_source(cam_cfg);
     dart_vision::GuideLightDetector light_detector(detector_yaml);
+    dart_vision::GreenLightYolo green_light_yolo(detector_yaml);
     dart_vision::ArmorDetector armor_detector(detector_yaml);
+
+    // 素材录制：默认按 'R' 手动开始/结束一场；--tag 用来标距离/条件
+    dart_vision::RecordConfig record_cfg = dart_vision::RecordConfig::load(detector_yaml);
+    record_cfg.session_tag = session_tag;
+    dart_vision::CaptureRecorder recorder(record_cfg);
+    if (reset_budget) recorder.reset_budget();
+    if (record_cfg.auto_start) recorder.start_session();
     dart_vision::YawSolver yaw_solver(camera_yaml, detector_yaml);
     dart_vision::Visualizer visualizer(detector_yaml);
+
+    // 装甲板 YOLO 降频：单帧推理 17~26 ms，在 18 ms 曝光（≈55 fps）下每帧都跑会把
+    // 主循环拖回 35 fps 左右。绿引导灯仍逐帧检测（≈3 ms），装甲板按此间隔推理，
+    // 间隔帧沿用上一帧结果（held=true），ROI 门控、Yaw 平滑与可视化行为不变。
+    int armor_interval = 1;
+    try {
+      YAML::Node detector_root = YAML::LoadFile(detector_yaml);
+      if (detector_root["armor"] && detector_root["armor"]["infer_every_n_frames"]) {
+        armor_interval = std::max(1, detector_root["armor"]["infer_every_n_frames"].as<int>());
+      }
+    } catch (const std::exception & e) {
+      std::cerr << "[Main] armor.infer_every_n_frames 读取失败，按 1（逐帧推理）处理: "
+                << e.what() << std::endl;
+    }
 
     if (force_no_gui) {
       visualizer.set_show_window(false);
@@ -136,15 +172,32 @@ int main(int argc, char ** argv)
     std::cout << "=== Dart Vision started ===\n"
               << "  Camera   : " << camera->name() << "\n"
               << "  LightDet : " << (light_detector.enabled() ? "ON" : "OFF") << "\n"
-              << "  ArmorDet : " << (armor_detector.enabled() && armor_detector.ready() ? "ON (YOLO26)" : "OFF") << "\n"
+              << "  GreenYOLO: "
+              << (green_light_yolo.enabled()
+                    ? (green_light_yolo.ready() ? "ON" : "ENABLED but model NOT ready (check OpenVINO / IR)")
+                    : "OFF")
+              << "\n"
+              << "  Recorder : " << (recorder.enabled() ? "READY (press 'R' to start a session)" : "OFF")
+              << "\n"
+              << "  RecBudget: " << [&recorder] {
+                   std::ostringstream oss;
+                   oss << std::fixed << std::setprecision(1) << recorder.recorded_minutes() << " / ";
+                   if (recorder.budget_minutes() > 0.0) oss << recorder.budget_minutes() << " min";
+                   else oss << "unlimited";
+                   return oss.str();
+                 }()
+              << "\n"
+              << "  ArmorDet : " << (armor_detector.enabled() && armor_detector.ready() ? "ON (YOLO26)" : "OFF")
+              << ", infer every " << armor_interval << " frame(s)\n"
               << "  Press 'q' or Ctrl+C to quit." << std::endl;
 
     uint64_t frame_id = 0;
     bool paused = false;
     double smoothed_fps = 0.0;
-    auto last_loop_time = dart_vision::Clock::now();
+    std::deque<dart_vision::TimePoint> fps_window;
     std::optional<cv::Rect> armor_roi;
     int roi_lost_frames = 0;
+    std::vector<dart_vision::ArmorDetection> last_armors;
 
     cv::Mat frame;
     dart_vision::TimePoint ts{};
@@ -170,9 +223,30 @@ int main(int argc, char ** argv)
       output.frame_id = frame_id;
       output.timestamp = ts;
 
-      // 双目标独立同时检测，互不干扰
+      // 双目标独立检测，互不干扰：绿灯逐帧（轻量），装甲板 YOLO 按 infer_every_n_frames 降频
       output.lights = light_detector.detect(frame);
-      output.armors = armor_detector.detect(frame);
+
+      // 绿灯 YOLO 分支：事件驱动触发 + 动态 ROI，只负责判断「是不是灯」，
+      // 灯心坐标仍由框内 HSV 质心精修给出（详见 green_light_yolo.hpp）。
+      const auto hsv_primary = output.primary_light();
+      const auto light_yolo_res = green_light_yolo.detect(frame, hsv_primary, frame_id);
+      if (green_light_yolo.enabled()) {
+        output.lights = green_light_yolo.fuse(frame, output.lights, light_yolo_res);
+      }
+      output.green_yolo_ran = light_yolo_res.ran;
+      output.green_yolo_ms = light_yolo_res.infer_ms;
+      output.green_yolo_roi = light_yolo_res.roi;
+
+      const bool run_armor =
+        armor_interval <= 1 || (frame_id % static_cast<uint64_t>(armor_interval) == 0U);
+      if (run_armor) {
+        last_armors = armor_detector.detect(frame);
+        output.armors = last_armors;
+      } else {
+        // 间隔帧沿用上一轮推理结果，标记 held，避免框闪烁、ROI 门控抖断
+        output.armors = last_armors;
+        for (auto & armor : output.armors) armor.held = true;
+      }
 
       // 绿引导灯联动 ROI：灯心左右各 1 个灯直径、向上 2 个灯直径；
       // 灯静止时 ROI 保持静止（死区 + 平滑），灯移动时跟随。
@@ -220,13 +294,24 @@ int main(int argc, char ** argv)
       auto t1 = dart_vision::Clock::now();
       output.detect_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-      const double loop_dt = std::chrono::duration<double>(t1 - last_loop_time).count();
-      last_loop_time = t1;
-      if (loop_dt > 1e-5) {
-        const double inst_fps = 1.0 / loop_dt;
-        smoothed_fps = (smoothed_fps <= 0.1) ? inst_fps : (0.15 * inst_fps + 0.85 * smoothed_fps);
+      // 真实出帧率：按相机时间戳统计最近 1 秒收到的帧数。
+      // 不用 1/loop_dt 的 EMA —— 装甲板降频后每帧耗时呈「轻/重」双峰，
+      // EMA 会被短帧拉高（实测虚报 75 fps，实际只有 ~50 fps）。
+      fps_window.push_back(ts);
+      while (fps_window.size() > 2 &&
+        std::chrono::duration<double>(ts - fps_window.front()).count() > 1.0) {
+        fps_window.pop_front();
+      }
+      if (fps_window.size() >= 2) {
+        const double span = std::chrono::duration<double>(ts - fps_window.front()).count();
+        if (span > 1e-6) smoothed_fps = static_cast<double>(fps_window.size() - 1) / span;
       }
       output.fps = smoothed_fps;
+
+      // 素材录制（按 'R' 开启后每帧写 mp4 + 索引；挖矿帧与抽帧走后台线程）
+      if (recorder.active()) {
+        recorder.on_frame(frame, output, camera->exposure_ms(), green_light_yolo.config().model_path);
+      }
 
       // 终端实时打印双目标 Yaw 差值
       visualizer.print_terminal(output, camera->exposure_ms());
@@ -243,8 +328,10 @@ int main(int argc, char ** argv)
           break;
         } else if (key == 's' || key == 'S') {
           visualizer.save_snapshot(frame);
-        } else if (key == 'r' || key == 'R') {
+        } else if (key == 'r') {
           visualizer.toggle_recording(frame.size(), smoothed_fps);
+        } else if (key == 'R') {
+          recorder.toggle_session();
         } else if (key == 'm' || key == 'M') {
           visualizer.toggle_light_mask();
         } else if (key == 65362 || key == 0x01000013 || key == 0x260000) {  // ↑

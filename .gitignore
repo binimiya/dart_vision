@@ -22,3 +22,9 @@ __pycache__/
 
 # 系统/驱动残留
 NVIDIA Corporation/
+
+# 发布包与本地脚本（不入库）
+dist/
+.workbuddy/
+_make_pkg.py
+_review.py

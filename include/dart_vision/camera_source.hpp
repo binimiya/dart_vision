@@ -22,11 +22,12 @@ struct CameraConfig
   std::string video_path;
   bool loop_video = true;
 
-  double exposure_ms = 4.0;
+  double exposure_ms = 46.0;             // 固定曝光（46 ms = 46000 µs，与 MVS 实测一致）
   double gain = 6.0;
-  double frame_rate = 60.0;
+  double frame_rate = 0.0;               // 0 = 不限制帧率（否则会钳制曝光）
   std::string vid_pid = "2bdf:0001";
   std::string balance_white_mode = "once"; // "off" | "once" | "continuous"
+  bool exposure_lock = true;             // true = 禁止运行期调曝光（↑/↓ 键不生效）
 };
 
 class CameraSource
@@ -37,7 +38,7 @@ public:
   // 读取一帧标准 OpenCV BGR 图像；超时或结束返回 false
   virtual bool read(cv::Mat & bgr_img, TimePoint & timestamp, int timeout_ms = 1000) = 0;
 
-  // 运行时动态调节曝光（仅实体工业相机生效）
+  // 运行时动态调节曝光（仅实体工业相机生效；exposure_lock=true 时被拒绝）
   virtual bool adjust_exposure(double delta_ms)
   {
     (void)delta_ms;

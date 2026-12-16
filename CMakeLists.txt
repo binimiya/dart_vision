@@ -79,6 +79,8 @@ endif()
 add_library(dart_vision_core STATIC
   src/camera_source.cpp
   src/guide_light_detector.cpp
+  src/green_light_yolo.cpp
+  src/capture_recorder.cpp
   src/yolo_engine.cpp
   src/armor_detector.cpp
   src/yaw_solver.cpp
@@ -126,9 +128,27 @@ if(OpenVINO_FOUND)
   target_link_libraries(yolo_probe PRIVATE dart_vision_core)
 endif()
 
+# ---------- 辅助工具：相机参数巡检 / 曝光固化（ExposureTime 写入 UserSet1） ----------
+if(DART_USE_HIKROBOT)
+  add_executable(camera_setup tools/camera_setup.cpp)
+  target_link_libraries(camera_setup PRIVATE dart_vision_core)
+
+  # 绿灯曝光扫描：逐档改曝光、跑真实 GuideLightDetector，输出命中率/质心抖动/帧率，
+  # 用来确定「绿灯还能精确识别的最低曝光」（换靶/换距离后复核余量）
+  add_executable(green_exposure_sweep tools/green_exposure_sweep.cpp)
+  target_link_libraries(green_exposure_sweep PRIVATE dart_vision_core)
+endif()
+
 # 设置 RPATH，运行时免手动 export LD_LIBRARY_PATH=/opt/MVS/lib/64
 if(DART_USE_HIKROBOT AND HIK_LIB_DIR)
-  set_target_properties(dart_vision calibrate_camera PROPERTIES
+  set(_hik_targets dart_vision calibrate_camera)
+  if(TARGET camera_setup)
+    list(APPEND _hik_targets camera_setup)
+  endif()
+  if(TARGET green_exposure_sweep)
+    list(APPEND _hik_targets green_exposure_sweep)
+  endif()
+  set_target_properties(${_hik_targets} PROPERTIES
     BUILD_RPATH "${HIK_LIB_DIR};/opt/MVS/lib/64"
     INSTALL_RPATH "${HIK_LIB_DIR};/opt/MVS/lib/64"
   )

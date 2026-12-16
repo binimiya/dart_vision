@@ -51,6 +51,14 @@ armor:
   infer_threads: 4            # CPU 推理线程数（0 表示自动；实测 4 线程最优：1440×1080 约 17.5ms，6/8 线程无明显收益）
   bind_big_cores: true        # Intel 混合架构绑定性能核（P-Core）
 
+  # 装甲板 YOLO 降频：绿引导灯逐帧检测（约 3 ms），装甲板推理按该间隔执行，
+  # 间隔帧沿用上一帧结果（held=true）。
+  # 当前曝光 33000 µs → 相机 30 fps，单帧 YOLO 17~26 ms 正好持平，降频没有收益，故用 1。
+  # 只有把曝光压到 ≤24 ms（≥40 fps）后，逐帧推理才会成为瓶颈，此时再按下面的关系调大：
+  #   1 = 逐帧（老行为）   2 ≈ 40 fps 档配套   3 ≈ 46 fps 档   4 ≈ 52 fps 档
+  # 代价是装甲板结果刷新率 = 主循环 fps / N，打数字优先就保持 1。
+  infer_every_n_frames: 1
+
   # 预处理：必须与模型导出时一致。
   # 本模型 rt_info 标记 resize_type=fit_to_window_letterbox、pad_value=114，
   # 即 Ultralytics 默认的“居中 letterbox + 灰色填充”。
@@ -58,8 +66,9 @@ armor:
   preprocess:
     letterbox: "center"       # "center" | "top_left"
     pad_value: -1             # -1 表示自动读取模型元数据（本模型为 114）
-    # 仅装甲板推理输入的软件提亮：相机曝光固定在绿灯标定的 16ms（20ms 下绿灯过曝漏检），
-    # 装甲板所需的亮度在这里补足。1.25 = 离线验证中数字识别正确的工作点（等价 ~20ms 像素亮度）。
+    # 仅装甲板推理输入的软件提亮。注意：相机曝光已于 2026-12-15 固定为 18000 µs（18 ms，≈55 fps），
+    # 画面亮度约为旧 16 ms 工作点的 1.1 倍；1.25 是 16 ms 时代的离线验证值，
+    # 18 ms 下若装甲板/红灯条过曝，优先把这里降回 1.0 再复核数字识别。
     brightness_gain: 1.25
 
   # 推理保持全图（裁剪 ROI 会超出模型训练分布，置信度骤降、数字/颜色出错；
@@ -126,3 +135,105 @@ display:
   show_light_mask: false      # 按 'm' 键可运行时实时切换显示引导灯绿色分割掩码
   terminal_print_hz: 10.0     # 终端实时打印频率（Hz）
   save_dir: "captures"        # 按 's' 手动存图、按 'r' 录屏的保存目录（绝不自动疯狂存图）
+
+# ------------------------------------------------------------------------------
+# 5. 绿灯 YOLO 分支（OpenVINO IR，与上面 OpenCV 绿色阈值检测融合）
+#    角色：只判断「是不是灯」，灯心坐标仍用框内 HSV 质心精修。
+#    触发：默认事件驱动（HSV 缺失/低分时才推理），正常跟踪时几乎不占算力。
+# ------------------------------------------------------------------------------
+guide_light_yolo:
+  enabled: true
+  model_path: "assets/green_light.xml"   # 与 green_light.bin 同名同目录
+  device: "CPU"                # "CPU" | "GPU" | "AUTO"（NUC 核显可用时改 GPU 更快）
+  infer_threads: 4             # OpenVINO CPU 推理线程数，实测 4 线程最划算
+  bind_big_cores: true         # Intel 混合架构绑定 P-Core
+
+  # 频率与触发
+  infer_every_n_frames: 3      # 最多每 3 帧推理一次（55fps 下摊薄到 ~5ms/帧）
+  trigger: "on_uncertain"      # "always" 每 N 帧必跑 | "on_uncertain" HSV 缺失或低分才跑
+  uncertain_score: 0.55        # HSV 自身分数低于此值视为「不确定」，交给 YOLO 复核
+
+  # 预处理：必须与导出时一致（Ultralytics 默认 居中 letterbox + 114 填充）
+  preprocess:
+    letterbox: "center"
+    pad_value: -1              # -1 读取模型元数据
+
+  # 解码
+  decode:
+    min_confidence: 0.35
+    nms_threshold: 0.45
+    nms: "auto"
+
+  # ROI：冷启动用静态下半屏，进入跟踪后按灯盘尺寸反算动态窗口
+  # 公式：ROI 边长 = 灯盘像素边长 × 1440 / target_object_px × (1 + pad_ratio)
+  # 用意：让网络输入里的灯稳定在 target_object_px，既提速又不脱离训练分布
+  roi:
+    enabled: true
+    mode: "dynamic"            # "static" 固定区域 | "dynamic" 跟随灯心
+    static_x: 0
+    static_y: 360
+    static_w: 1440
+    static_h: 720
+    target_object_px: 30       # 输入里希望灯多大（训练时灯盘 8~30px，别放太猛）
+    min_side: 240
+    max_side: 1440
+    pad_ratio: 0.25
+    expand_factor: 1.6         # 连续漏检时 ROI 外扩倍率
+    reset_after_misses: 3      # 连续漏检 3 帧后退回静态 ROI 重新找
+
+  # 融合规则
+  fuse:
+    add_conf: 0.50             # 两路互认 / 仅 YOLO 输出所需置信度
+    allow_yolo_only: true      # HSV 丢灯时允许只用 YOLO 结果兜底
+    reject_unconfirmed: false  # 用 YOLO 否决 HSV 误检（默认关，怕误杀真灯）
+    reject_score: 0.30         # HSV 自身分数低于此值才允许被否决
+    refine_center: true        # 框内 HSV 质心精修（亚像素）
+    refine_green_diff: 26      # 精修用绿色判据：G - max(R,B) 下限
+    refine_min_val: 55         # 精修用绿色判据：G 通道亮度下限
+
+# ------------------------------------------------------------------------------
+# 6. 实机素材录制（为「继续训练」采集，不是给人看的录像）
+#    按 'r' 是旧的纯 mp4 录像；按 'R' 是本节的「数据集场次」录制。
+#    场次目录：captures/<YYYYmmdd_HHMMSS>[_<tag>]/
+#      video.mp4     原始帧连续录像（无叠加）
+#      frames/*.jpg  每 N 帧抽一张
+#      mine/*.jpg    自动筛出的可疑帧（最值钱，优先标注）
+#      index.jsonl   每帧双路结果 + 耗时，训练时对齐标注
+#      session.json  场次元信息与统计
+# ------------------------------------------------------------------------------
+record:
+  enabled: true
+  auto_start: false            # false = 按 'R' 手动开始（推荐）；true = 启动即录
+  dir: "captures"
+
+  video:
+    enabled: true
+    fps: 55                    # 必须与相机实际帧率一致（18000us 曝光 ≈ 55fps；33000us 改 30）
+    stride: 2                  # 每几帧写一帧进 mp4；2 = 隔帧取，体积减半
+    scale: 0.5                 # mp4 缩放比例；0.5 = 720x540，只用于回看，标注用原图
+    # 体积估算：720x540 @ 27.5fps，约 12~20 MB/分钟 → 30 分钟 ≈ 400~600 MB
+
+  frames:
+    every_n: 3                 # 每 3 帧抽一张原图；0 = 关闭
+    only_when_light: true      # 只在检测到灯时抽帧，避免 30 分钟素材撑爆磁盘
+    jpeg_quality: 92
+    max: 1200                  # frames/ 上限
+
+  # 挖矿规则：只存「模型不会的」帧，避免标注量爆炸
+  mine:
+    gray_low: 0.20             # YOLO 置信灰区下界：模型在犹豫
+    gray_high: 0.50
+    miss_frames: 3             # 连续漏检 >= 3 帧算事件
+    jump_px: 10.0              # 中心帧间跳变 > 10 px 算事件
+    min_gap_frames: 15         # 同类事件 0.5 s 内只存一张（去重）
+    random_every_n_frames: 450 # 约每 15 s 抽一张纯场景负样本
+    max: 400                   # 单场次挖矿帧上限
+
+  limits:
+    max_mb: 2500               # 单场次总大小上限（MB）：30 分钟 mp4 + 图片约 1 GB，留足余量
+    min_free_mb: 2048          # 剩余磁盘低于此值自动停录
+    queue_max: 12              # 后台写盘队列长度（满则丢，绝不阻塞主循环）
+    async_write: true          # false = 同步落盘（调试用，会掉帧）
+    # 累计录制时长上限（分钟）：跨场次、跨进程持久化，记在 captures/.record_budget_seconds
+    # 到上限后按 'R' 会提示「已达累计上限」并拒绝开始；清零用 --reset-budget
+    max_total_minutes: 30

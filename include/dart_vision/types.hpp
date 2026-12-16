@@ -32,6 +32,14 @@ struct YawEstimate
   double delta_v_px = 0.0;        // 相对标定主点 cy 的垂直像素差值
 };
 
+// 引导灯结果来自哪条分支：纯 OpenCV / 纯 YOLO / 两者互认
+enum class LightSource
+{
+  Hsv = 0,
+  Yolo = 1,
+  Hybrid = 2
+};
+
 struct GuideLightDetection
 {
   cv::Point2f center{0.0f, 0.0f}; // 亚像素加权质心
@@ -41,6 +49,9 @@ struct GuideLightDetection
   double halo_green_ratio = 0.0;
   double score = 0.0;
   YawEstimate yaw;
+
+  LightSource source = LightSource::Hsv; // 结果来源（调试与统计用）
+  float yolo_score = 0.0f;               // 对应 YOLO 框的置信度，0 表示无
 };
 
 struct ArmorDetection
@@ -70,6 +81,11 @@ struct FrameOutput
   std::vector<GuideLightDetection> lights; // 按评分从高到低排序，[0] 为主目标
   std::vector<ArmorDetection> armors;      // 按置信度从高到低排序，[0] 为主目标
   std::optional<cv::Rect> armor_roi;       // 由绿引导灯锚定的装甲板 ROI（空表示全图）
+
+  // 绿灯 YOLO 分支本帧状态（未启用时恒为 false/0）
+  bool green_yolo_ran = false;
+  double green_yolo_ms = 0.0;
+  cv::Rect green_yolo_roi;
 
   std::optional<GuideLightDetection> primary_light() const
   {

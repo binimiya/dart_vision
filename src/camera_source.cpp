@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 
@@ -129,6 +130,13 @@ private:
 #ifdef DART_HAS_HIKROBOT
 // -----------------------------------------------------------------------------
 // 海康工业相机源（基于官方 MVS SDK，直接转换输出标准 BGR8_Packed）
+//
+// 曝光策略（2026-12-15 固化）：
+//   · 每次打开设备（首连 / 断线重连）都强制 ExposureAuto=OFF，写入 camera.yaml 的
+//     exposure_ms（46 ms = 46000 µs），并用回读值覆盖内存值；
+//   · frame_rate=0 时关闭帧率限制，否则相机会把 46 ms 曝光钳制到 1/fps；
+//   · 回读值若被钳制，打印 WARNING，避免“配置改了但画面亮度没变”的隐性漂移；
+//   · exposure_lock=true 时拒绝运行期 ↑/↓ 调曝光，所有识别/标定场景都用同一曝光。
 // -----------------------------------------------------------------------------
 class HikCamera : public CameraSource
 {
@@ -169,6 +177,13 @@ public:
 
   bool adjust_exposure(double delta_ms) override
   {
+    if (cfg_.exposure_lock) {
+      std::cout << "[HikCamera] Exposure locked at " << exposure_ms_.load()
+                << " ms (camera.exposure_lock=true); 需要现场微调请改 config/camera.yaml 的 exposure_ms"
+                << std::endl;
+      return false;
+    }
+
     std::lock_guard<std::mutex> lock(handle_mtx_);
     double next_ms = std::clamp(exposure_ms_.load() + delta_ms, 0.05, 100.0);
     exposure_ms_.store(next_ms);
@@ -179,7 +194,11 @@ public:
       std::cerr << "[HikCamera] Set ExposureTime failed: 0x" << std::hex << ret << std::dec << std::endl;
       return false;
     }
-    std::cout << "[HikCamera] ExposureTime -> " << next_ms << " ms" << std::endl;
+    const double actual_us = read_float("ExposureTime", -1.0);
+    if (actual_us > 0.0) {
+      exposure_ms_.store(actual_us / 1000.0);
+    }
+    std::cout << "[HikCamera] ExposureTime -> " << exposure_ms_.load() << " ms" << std::endl;
     return true;
   }
 
@@ -226,6 +245,15 @@ private:
     }
   }
 
+  // 读取浮点节点当前值（失败返回 fallback），用于曝光/增益/帧率回读校验
+  double read_float(const char * key, double fallback) const
+  {
+    if (!handle_) return fallback;
+    MVCC_FLOATVALUE info{};
+    if (MV_CC_GetFloatValue(handle_, key, &info) != MV_OK) return fallback;
+    return static_cast<double>(info.fCurValue);
+  }
+
   void capture_start()
   {
     capturing_.store(false);
@@ -268,16 +296,61 @@ private:
         set_enum("BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_OFF);
       }
 
-      // 手动固定曝光与增益
-      set_enum("ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
-      set_enum("GainAuto", MV_GAIN_MODE_OFF);
-      set_float("ExposureTime", static_cast<float>(exposure_ms_.load() * 1000.0));
-      set_float("Gain", static_cast<float>(cfg_.gain));
-
-      // 设置采集帧率
+      // 帧率必须放在曝光之前：帧率限制生效时相机会把曝光钳制到 1/fps。
+      // frame_rate = 0 表示关闭帧率控制（自由出帧），46 ms 曝光下实际约 21.5 fps。
       if (cfg_.frame_rate > 0.0) {
         MV_CC_SetBoolValue(handle_, "AcquisitionFrameRateEnable", true);
         set_float("AcquisitionFrameRate", static_cast<float>(cfg_.frame_rate));
+      } else if (MV_CC_SetBoolValue(handle_, "AcquisitionFrameRateEnable", false) != MV_OK) {
+        std::cerr << "[HikCamera] Warning: failed to disable AcquisitionFrameRateEnable, "
+                  << "exposure may be clamped by frame rate." << std::endl;
+      }
+
+      // 手动固定曝光与增益（ExposureAuto 必须 OFF，否则曝光会随场景自己漂移）
+      set_enum("ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
+      set_enum("GainAuto", MV_GAIN_MODE_OFF);
+      const double target_us = cfg_.exposure_ms * 1000.0;
+      set_float("ExposureTime", static_cast<float>(target_us));
+      set_float("Gain", static_cast<float>(cfg_.gain));
+
+      // 回读校验：相机可能因帧率限制 / 曝光范围把设定值钳制，这里以相机实际生效值为准
+      MVCC_FLOATVALUE exp_info{};
+      if (MV_CC_GetFloatValue(handle_, "ExposureTime", &exp_info) == MV_OK) {
+        exposure_ms_.store(static_cast<double>(exp_info.fCurValue) / 1000.0);
+        std::cout << "[HikCamera] ExposureTime = " << exp_info.fCurValue << " us ("
+                  << exposure_ms_.load() << " ms) [range " << exp_info.fMin << " ~ "
+                  << exp_info.fMax << " us]" << std::endl;
+        if (std::abs(static_cast<double>(exp_info.fCurValue) - target_us) >
+            std::max(50.0, target_us * 0.001)) {
+          std::cerr << "[HikCamera] WARNING: requested exposure " << target_us
+                    << " us but camera applied " << exp_info.fCurValue
+                    << " us. 检查 camera.frame_rate 是否为 0（帧率限制会钳制曝光）。" << std::endl;
+        }
+      } else {
+        std::cerr << "[HikCamera] WARNING: ExposureTime readback failed, cannot verify exposure."
+                  << std::endl;
+      }
+
+      const double gain_actual = read_float("Gain", -1.0);
+      if (gain_actual >= 0.0) {
+        std::cout << "[HikCamera] Gain = " << gain_actual << " dB" << std::endl;
+      }
+
+      bool frame_rate_enabled = false;
+      if (MV_CC_GetBoolValue(handle_, "AcquisitionFrameRateEnable", &frame_rate_enabled) == MV_OK) {
+        std::cout << "[HikCamera] AcquisitionFrameRateEnable = " << (frame_rate_enabled ? "true" : "false");
+        if (frame_rate_enabled) {
+          const double fps_set = read_float("AcquisitionFrameRate", -1.0);
+          if (fps_set > 0.0) std::cout << ", target fps = " << fps_set;
+        }
+        const double fps_result = read_float("ResultingFrameRate", -1.0);
+        if (fps_result > 0.0) std::cout << ", resulting fps = " << fps_result;
+        std::cout << std::endl;
+      }
+
+      if (cfg_.exposure_lock) {
+        std::cout << "[HikCamera] Exposure locked: 运行期 ↑/↓ 不会改变曝光（camera.exposure_lock=true）"
+                  << std::endl;
       }
 
       ret = MV_CC_StartGrabbing(handle_);
@@ -377,7 +450,7 @@ private:
   }
 
   CameraConfig cfg_;
-  std::atomic<double> exposure_ms_{4.0};
+  std::atomic<double> exposure_ms_{46.0};
 
   std::mutex handle_mtx_;
   void * handle_ = nullptr;
@@ -411,6 +484,7 @@ CameraConfig load_camera_config(const std::string & camera_yaml_path)
     if (node["frame_rate"]) cfg.frame_rate = node["frame_rate"].as<double>();
     if (node["vid_pid"]) cfg.vid_pid = node["vid_pid"].as<std::string>();
     if (node["balance_white_mode"]) cfg.balance_white_mode = node["balance_white_mode"].as<std::string>();
+    if (node["exposure_lock"]) cfg.exposure_lock = node["exposure_lock"].as<bool>();
   }
   return cfg;
 }
