@@ -30,8 +30,9 @@ struct RecordConfig
   std::string session_tag;        // 由命令行 --tag 传入
 
   bool record_video = true;
-  int video_fps = 55;             // 相机实际帧率（18000us 曝光 ≈ 55fps），必须与相机一致
-  int video_stride = 2;           // 每几帧写一帧进 mp4（2 = 隔帧取，体积减半）
+  int video_fps = 0;              // 0 = 自动跟随实测帧率；>0 = 固定（必须与相机实际帧率一致）
+  int video_target_fps = 27;      // 期望的 mp4 回放帧率，用于自动计算 stride
+  int video_stride = 0;           // 0 = 自动（实测 fps / target_fps）；>0 = 固定隔帧数
   double video_scale = 0.5;       // mp4 缩放比例（0.5 = 720x540，只用于回看，标注用原图）
 
   int frames_every_n = 3;         // 0 = 不连续抽帧

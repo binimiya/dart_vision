@@ -90,15 +90,24 @@ struct CaptureRecorder::Impl
 
   // ---- 累计录制额度（跨场次、跨进程持久化）----
   double base_total_s = 0.0;  // 本次启动之前已经录掉的秒数
+  double fps_locked = 0.0;    // 本场实测并锁定的帧率（video.fps=0 时用）
+  bool writer_failed = false;
 
   std::string budget_path() const { return cfg.dir + "/.record_budget_seconds"; }
 
   double session_seconds() const
   {
-    // 口径：与 mp4 实际长度一致 = 录像帧数 / 相机帧率。
+    // 口径：与 mp4 实际长度一致 = 录像帧数 / 实际帧率。
     // 注意必须用 frame_count（每帧都进 mp4），不能用 frames_written（那是 1/N 抽图计数）。
-    const double fps = static_cast<double>(std::max(1, cfg.video_fps));
-    return static_cast<double>(frame_count) / fps;
+    return static_cast<double>(frame_count) / session_fps();
+  }
+
+  // 实际帧率：auto 模式下用实测值并锁定；都没有时退回 60（宁可估粗，不噪声除零）
+  double session_fps() const
+  {
+    if (fps_locked > 0.0) return fps_locked;
+    if (cfg.video_fps > 0) return static_cast<double>(cfg.video_fps);
+    return 60.0;
   }
 
   void load_budget()
@@ -319,6 +328,7 @@ RecordConfig RecordConfig::load(const std::string & detector_yaml_path)
   if (node["video"]) {
     if (node["video"]["enabled"]) cfg.record_video = node["video"]["enabled"].as<bool>();
     if (node["video"]["fps"]) cfg.video_fps = node["video"]["fps"].as<int>();
+    if (node["video"]["target_fps"]) cfg.video_target_fps = node["video"]["target_fps"].as<int>();
     if (node["video"]["stride"]) cfg.video_stride = node["video"]["stride"].as<int>();
     if (node["video"]["scale"]) cfg.video_scale = node["video"]["scale"].as<double>();
   }
@@ -349,8 +359,9 @@ RecordConfig RecordConfig::load(const std::string & detector_yaml_path)
     }
   }
 
-  cfg.video_fps = std::max(1, cfg.video_fps);
-  cfg.video_stride = std::clamp(cfg.video_stride, 1, 10);
+  cfg.video_fps = std::max(0, cfg.video_fps);  // 0 = 自动跟随实测帧率
+  cfg.video_target_fps = std::clamp(cfg.video_target_fps, 5, 60);
+  cfg.video_stride = std::clamp(cfg.video_stride, 0, 20);
   cfg.video_scale = std::clamp(cfg.video_scale, 0.1, 1.0);
   cfg.frames_every_n = std::max(0, cfg.frames_every_n);
   cfg.jpeg_quality = std::clamp(cfg.jpeg_quality, 60, 100);
@@ -465,6 +476,8 @@ bool CaptureRecorder::start_session()
   s.has_prev = false;
   s.dropped = 0;
   s.bytes_written = 0.0;
+  s.fps_locked = 0.0;
+  s.writer_failed = false;
   s.t_start = std::chrono::steady_clock::now();
 
   {
@@ -540,18 +553,37 @@ void CaptureRecorder::on_frame(
   if (!model_note.empty() && s.model_note.empty()) s.model_note = model_note;
 
   // 1) 连续录像（懒加载，第一帧才知道尺寸；隔帧 + 降采样控制体积）
-  const int stride = std::max(1, s.cfg.video_stride);
   const double vscale = std::clamp(s.cfg.video_scale, 0.1, 1.0);
   const cv::Size mp4_size(
     std::max(2, static_cast<int>(std::lround(raw_bgr.cols * vscale))),
     std::max(2, static_cast<int>(std::lround(raw_bgr.rows * vscale))));
 
-  if (s.cfg.record_video && !s.writer.isOpened()) {
-    const int codec = cv::VideoWriter::fourcc('m', 'p', '4', 'v');
-    const double wfps = std::max(1.0, static_cast<double>(s.cfg.video_fps) / stride);
-    s.writer.open(s.session_dir + "/video.mp4", codec, wfps, mp4_size, true);
-    if (!s.writer.isOpened()) {
-      std::cerr << "[Recorder] video.mp4 打开失败，本场只存图片" << std::endl;
+  // 自动帧率：video.fps=0 时用实测 fps；没测稳之前不写 mp4，避免长度口径错
+  if (s.fps_locked <= 0.0 && s.cfg.video_fps <= 0 && out.fps >= 5.0) {
+    s.fps_locked = out.fps;
+  }
+
+  // 自动 stride：把输出帧率压到 target_fps 附近，避免 165 fps 写成 82 fps 把体积撑爆
+  const int stride = s.cfg.video_stride > 0
+                       ? s.cfg.video_stride
+                       : std::max(1, static_cast<int>(std::lround(
+                                       s.session_fps() / std::max(1.0, static_cast<double>(s.cfg.video_target_fps)))));
+  const int codec = cv::VideoWriter::fourcc('m', 'p', '4', 'v');
+
+  if (s.cfg.record_video && !s.writer.isOpened() && !s.writer_failed) {
+    const double target_fps = (s.cfg.video_fps > 0) ? static_cast<double>(s.cfg.video_fps) : s.fps_locked;
+    if (target_fps >= 5.0) {
+      const double wfps = std::max(1.0, target_fps / stride);
+      s.writer.open(s.session_dir + "/video.mp4", codec, wfps, mp4_size, true);
+      if (!s.writer.isOpened()) {
+        s.writer_failed = true;
+        std::cerr << "[Recorder] video.mp4 打开失败，本场只存图片" << std::endl;
+      } else {
+        std::cout << "[Recorder] mp4: " << mp4_size.width << "x" << mp4_size.height
+                  << " @ " << std::fixed << std::setprecision(1) << wfps << " fps"
+                  << "（相机 " << std::setprecision(0) << target_fps << " fps, stride " << stride << "）"
+                  << std::endl;
+      }
     }
   }
   if (s.writer.isOpened() && (s.frame_count % stride == 0)) {

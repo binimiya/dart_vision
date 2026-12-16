@@ -22,7 +22,7 @@ struct CameraConfig
   std::string video_path;
   bool loop_video = true;
 
-  double exposure_ms = 46.0;             // 固定曝光（46 ms = 46000 µs，与 MVS 实测一致）
+  double exposure_ms = 5.0;              // 固定曝光（5 ms = 5000 µs，默认工作点）
   double gain = 6.0;
   double frame_rate = 0.0;               // 0 = 不限制帧率（否则会钳制曝光）
   std::string vid_pid = "2bdf:0001";

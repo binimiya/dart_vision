@@ -77,30 +77,34 @@ cd dart_vision
 | `r` | 手动开始 / 停止录屏至 `captures/` |
 | `Space` | 暂停 / 恢复画面 |
 
-### 5. 曝光 33000 µs（33 ms，≈30 fps）—— 真实距离（15 m / 24 m）标定前的工作点
-2026-12-15 起，相机曝光在代码层与相机层都被固化。当晚压过三档：
-46000 µs（46 ms，21.7 fps，与 MVS 原始画面一致）→ **33000 µs（33 ms，30.1 fps，当前）**，
-中途还试过 18000 µs（18 ms，55.0 fps），但**已回退**，原因见下。
+### 5. 曝光 5000 µs（5 ms）—— 2026-12-17 起的新默认工作点
+2026-12-15 起曝光被固化在相机层与代码层，遍历过三档：
+46000 µs（46 ms，21.7 fps，与 MVS 原始画面一致）→ 33000 µs（33 ms，30.1 fps）→
+**5000 µs（5 ms，当前默认）**。17100 µs 附近是质心跳变的临界点，5 ms 远在其下。
 
-| 曝光 | 出帧 | 绿灯命中率 | 质心抖动 | 说明 |
+| 曝光 | 出帧（实测上限） | 绿灯命中率 | 质心抖动 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| 33000 µs | 30.1 fps | 44/45 | 0.13 px | **当前工作点**，3~4 m 测试画面上余量充足 |
-| 18000 µs | 55.0 fps | 45/45 | 0.06 px | 仅在 3~4 m 测试距离成立，**不可直接用于真实距离** |
-| 17500 µs | 56.6 fps | 45/45 | 0.05 px | 上述测试距离下的稳定下限 |
+| 33000 µs | 30.1 fps | 44/45 | 0.13 px | 旧工作点，3~4 m 测试画面上余量充足 |
+| 18000 µs | 55.0 fps | 45/45 | 0.06 px | 曾在 3~4 m 测试距离验证 |
+| 5000 µs | ≈165 fps（相机上限 165.9） | 待实机复测 | 待实机复测 | **当前默认**，画面暗一个数量级 |
 | 17000 µs | 58.2 fps | 45/45 | 32.5 px | 临界：命中有但质心乱跳，任何距离都不能用 |
 
-> **为什么回退**：真实使用距离是 15 m 与 24 m，而这次扫描的画面上灯只有 3~4 m（亮核撑满、整片过曝）。
-> 距离越远灯越小，`min_area` / 过曝融合 `bright_core_thresh` / 外围暗度判据的余量完全不同，
-> 3~4 m 扫出来的「最低曝光」搬到 15/24 m 很可能直接丢灯。所以保持 33000 µs，
-> 等灯放到真实距离后再用下面的 `green_exposure_sweep` 重新扫一遍定档。
+> **5 ms 的代价与机会**：
+> 画面亮度只有 33 ms 的约 1/6，绿灯亮核面积、`min_area` / 过曝融合 `bright_core_thresh` /
+> 外围暗度判据的余量都变小，**首次实机务必看 `[m]` 掩码确认灯还在**，必要时用
+> `green_exposure_sweep` 重新扫档；反过来，暗画面更接近 `green_dark_v1` 的训练域（合成 V≈25），
+> 绿灯 YOLO 可能反而更稳——这条要靠实机回放验证，别先入为主。
+> 另外帧率冲到 ~165 fps 后，装甲板 YOLO（17~26 ms/帧）会成为瓶颈，
+> `armor.infer_every_n_frames` 需要从 1 调大（建议 3 起试）。
 
 | 位置 | 设定 | 说明 |
 | :---: | :--- | :--- |
-| `config/camera.yaml` | `exposure_ms: 33.0` | 每次启动 / 断线重连 / 标定工具都写这个值 |
-| `config/camera.yaml` | `frame_rate: 0.0` | 关闭帧率限制，33 ms 曝光自由出帧 30 fps；若设成 60 等固定值，相机会反钳曝光 |
+| `config/camera.yaml` | `exposure_ms: 5.0` | 每次启动 / 断线重连 / 标定工具都写这个值 |
+| `config/camera.yaml` | `frame_rate: 0.0` | 关闭帧率限制，曝光 <6 ms 后由读出上限决定（~165 fps）；设成固定值会反钳曝光 |
 | `config/camera.yaml` | `exposure_lock: true` | 锁定曝光，运行期 ↑/↓ 不生效，防止误调后识别亮度漂移 |
-| 相机 UserSet1 | 由 `camera_setup --apply --save` 写入 | 设为上电默认用户集，MVS / 任意程序打开相机时初始就是 33 ms |
-| `config/detector.yaml` | `armor.infer_every_n_frames: 1` | 33 ms 下相机 30 fps、YOLO 约 30 ms/帧正好持平，降频无收益；压到 ≤24 ms 再调大 |
+| 相机 UserSet1 | 由 `camera_setup --apply --save` 写入 | 设为上电默认用户集，MVS / 任意程序打开相机时初始就是 5 ms |
+| `config/detector.yaml` | `armor.infer_every_n_frames: 1` | 5 ms 下主循环远超 YOLO 速度，建议改为 3~5 |
+| `config/detector.yaml` | `record.video.fps: 0` | 录制自动跟随实测帧率，别再写死 |
 
 > 曝光与帧率是同一个时间预算：`曝光 + ~0.17 ms 开销 ≈ 1/帧率`。
 > 21.7 fps ↔ 46 ms、30 fps ↔ 33 ms、39.7 fps ↔ 24 ms、55 fps ↔ 18 ms。
@@ -118,19 +122,20 @@ cd dart_vision
 ./build/green_exposure_sweep                        # 默认档位 33000…10000 µs
 ./build/green_exposure_sweep 30000 26000 22000 18000 --frames 150
 
-# 按 camera.yaml 写入 33 ms 曝光等参数，并固化到 UserSet1（设为上电默认）
+# 按 camera.yaml 写入 5 ms 曝光等参数，并固化到 UserSet1（设为上电默认）
 ./build/camera_setup --apply --save
 
 # 需要回退到出厂用户集时
 ./build/camera_setup --restore-default
 ```
 
-> 启动日志会打印相机回读值，例如 `[HikCamera] ExposureTime = 33000 us (33 ms)`、
-> `AcquisitionFrameRateEnable = false, resulting fps = ~30.1`，以及
+> 启动日志会打印相机回读值，例如 `[HikCamera] ExposureTime = 5000 us (5 ms)`、
+> `AcquisitionFrameRateEnable = false, resulting fps = ~165`，以及
 > `ArmorDet : ON (YOLO26), infer every 1 frame(s)`；
 > 若被帧率或曝光范围钳制，会打印 `WARNING: requested exposure ... but camera applied ...`。
-> `guide_light` 阈值与 `armor.preprocess.brightness_gain: 1.25` 是在 16 ms 曝光下标定的，
-> 33 ms 下画面亮度约为原来的 2 倍，换靶后需复核一次（过曝时优先把 `brightness_gain` 降回 `1.0`）。
+> `guide_light` 阈值与 `armor.preprocess.brightness_gain: 1.25` 是在 16~33 ms 曝光下标定的，
+> 5 ms 下画面亮度只有原来的约 1/6，换靶后必须复核一次
+> （装甲板发暗就把 `brightness_gain` 提到 1.6~2.0，绿灯丢就重新扫曝光）。
 > 主循环 FPS 现按相机时间戳统计最近 1 秒帧数（旧的 `1/loop_dt` 平滑在双峰耗时时会虚报）。
 
 ### 6. YOLO 模型自检 / 预处理对照 / 性能基准（可选）
