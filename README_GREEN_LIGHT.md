@@ -96,6 +96,30 @@ python3 -m pip install --user openvino
 python3 scripts/export_ir.py --onnx assets/green_light.onnx --out assets/
 ```
 
+### 上机体检：先量再改架构
+
+5 ms 曝光要不要配 165 fps、异步线程（B 方案）值不值得做，别靠猜，跑一遍：
+
+```bash
+bash scripts/nuc_bench.sh                # 默认 600 s
+bash scripts/nuc_bench.sh --seconds 120  # 快速冒烟
+```
+
+它同时量五件事并直接给结论：相机真实出帧率、主循环帧率、丢帧/超时警告、
+P-core 热降频趋势、绿灯命中率。产物在 `bench_out/<时间戳>/`。
+
+判定口径（可用参数覆盖）：
+
+| 指标 | 阈值 | 参数 |
+| :--- | :--- | :--- |
+| 相机出帧 | ≥ 150 fps | `--min-cam-fps` |
+| 主循环 | ≥ 45 fps | `--min-loop-fps` |
+| 丢帧警告 | 0 条 | 固定 |
+| 热稳定性 | 末段 ≥ 首段 85% | 固定 |
+
+> 注意：同步代码下即使相机跑到 165 fps，主循环也会被推理卡在 ~45 fps 并丢帧，
+> 这种「不崩」不算稳定。脚本判定为「165 可以保住」之后，再去做 INT8 与 B 方案。
+
 ## 四、调参指南（按现象对号入座）
 
 | 现象 | 调什么 |

@@ -56,9 +56,9 @@ armor:
   # 当前曝光 5000 µs → 帧率由传感器读出决定（远高于 30 fps），单帧 YOLO 17~26 ms
   # 会明显跟不上主循环，务必按下面关系调大间隔，否则白烧 CPU：
   #   1 = 逐帧（老行为）   2 ≈ 40 fps 档配套   3 ≈ 46 fps 档   4 ≈ 52 fps 档
-  #   5 ms 曝光下建议从 3 起试，按实测主循环 fps 与识别刷新率再定。
+  # 5 ms 曝光下取 3：装甲板刷新约 15 Hz，主循环能把帧率让给绿灯检测与采集。
   # 代价是装甲板结果刷新率 = 主循环 fps / N，打数字优先就调小。
-  infer_every_n_frames: 1
+  infer_every_n_frames: 3
 
   # 预处理：必须与模型导出时一致。
   # 本模型 rt_info 标记 resize_type=fit_to_window_letterbox、pad_value=114，
