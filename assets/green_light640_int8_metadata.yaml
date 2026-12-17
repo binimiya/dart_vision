@@ -1,0 +1,22 @@
+description: Ultralytics YOLO11n model trained on D:\dl_tmp\dark.yaml
+author: Ultralytics
+date: '2026-12-17T14:25:45.598999'
+version: 8.3.163
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: detect
+batch: 1
+imgsz:
+- 640
+- 640
+names:
+  0: green_light
+args:
+  batch: 1
+  fraction: 1.0
+  half: false
+  int8: true
+  dynamic: false
+  nms: false
+channels: 3

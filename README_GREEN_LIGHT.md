@@ -61,6 +61,27 @@ roi:
 现场核对走了哪条路：`DART_GL_DEBUG=1 ./build/dart_vision ...`，每帧会打印
 `mode=crop|full|static roi=WxH dets=N ms=...`。
 
+#### INT8 量化（`assets/green_light640_int8.xml`）
+
+```bash
+python -c "from ultralytics import YOLO; YOLO('best.pt').export(format='openvino', imgsz=640, int8=True, data='dark.yaml')"
+```
+
+实测（同一批 30 个灯，IoU≥0.3）：
+
+| 指标 | FP32 640 | INT8 640 |
+|---|---|---|
+| 0–12 px 小灯（1:1 裁剪） | 100% | **100%** |
+| 整体召回（1:1 裁剪） | 80.0% | 80.0% |
+| 裁剪±40 px 抖动 | 80.0% | 80.0% |
+| 纯推理耗时（i5-8259U） | 30.4 ms | **19.4 ms** |
+| 整帧含 HSV 耗时 | 45.5 ms | **34.8 ms** |
+
+**为什么只有 1.6 倍而不是 3~4 倍**：这台小电脑是 i5-8259U（8 代 Coffee Lake），
+既没有 AVX-512 也没有 VNNI，INT8 只能靠 AVX2 等效算力，加速被硬件卡死。
+想要更大收益得换平台，或者继续降输入尺寸（480 约再省 44%）。
+校准集只有验证集 41 张（NNCF 默认要 300），要更稳就多喂实拍图。
+
 ### 3. 融合：YOLO 管「是不是灯」，OpenCV 管「灯心在哪」
 
 | 规则 | 条件 | 结果 |
