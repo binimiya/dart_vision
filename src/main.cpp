@@ -252,27 +252,30 @@ int main(int argc, char ** argv)
       // 绿引导灯联动 ROI：灯心左右各 1 个灯直径、向上 2 个灯直径；
       // 灯静止时 ROI 保持静止（死区 + 平滑），灯移动时跟随。
       // 装甲板推理仍走全图（裁剪会破坏数字识别），ROI 只做输出门控与可视化。
-      if (const auto light = output.primary_light()) {
-        roi_lost_frames = 0;
-        const float d = std::max(
-          1.0f,
-          std::max(
-            static_cast<float>(light->bbox.width),
-            static_cast<float>(light->bbox.height)));
-        const cv::Rect desired = roi_from_light(*light);
-        if (!armor_roi) {
-          armor_roi = desired;
-        } else {
-          smooth_roi(*armor_roi, desired, std::max(2.0f, kRoiDeadbandRatio * d));
-        }
-        const cv::Rect clipped = *armor_roi & cv::Rect(0, 0, frame.cols, frame.rows);
-        if (clipped.width > 0 && clipped.height > 0) {
-          armor_roi = clipped;
-        } else {
+      // 装甲板停用时不计算也不画这个框，画面里只留绿灯本身。
+      if (armor_detector.enabled()) {
+        if (const auto light = output.primary_light()) {
+          roi_lost_frames = 0;
+          const float d = std::max(
+            1.0f,
+            std::max(
+              static_cast<float>(light->bbox.width),
+              static_cast<float>(light->bbox.height)));
+          const cv::Rect desired = roi_from_light(*light);
+          if (!armor_roi) {
+            armor_roi = desired;
+          } else {
+            smooth_roi(*armor_roi, desired, std::max(2.0f, kRoiDeadbandRatio * d));
+          }
+          const cv::Rect clipped = *armor_roi & cv::Rect(0, 0, frame.cols, frame.rows);
+          if (clipped.width > 0 && clipped.height > 0) {
+            armor_roi = clipped;
+          } else {
+            armor_roi.reset();
+          }
+        } else if (armor_roi && ++roi_lost_frames > kRoiHoldLostFrames) {
           armor_roi.reset();
         }
-      } else if (armor_roi && ++roi_lost_frames > kRoiHoldLostFrames) {
-        armor_roi.reset();
       }
 
       // 识别到引导灯（或刚丢失的前几帧）时，ROI 外的装甲板不输出；
