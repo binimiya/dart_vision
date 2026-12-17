@@ -39,6 +39,9 @@ struct GreenLightYoloConfig
   //   "on_uncertain" —— 每 N 帧，且仅当 HSV 没结果或分数低于 uncertain_score 时才跑
   std::string trigger = "on_uncertain";
   double uncertain_score = 0.55;
+  // 即使 HSV 很确定，也每 N 帧让 YOLO 复核一次（0 = 关闭）。
+  // 不设它的话，HSV 一旦自己能认出来，YOLO 就永远不跑，倒影/反光这类 HSV 误检没人能拦。
+  int confirm_every_n_frames = 0;
 
   // ROI：冷启动用静态区域，进入跟踪后按灯盘尺寸反算动态窗口
   bool roi_enabled = true;
@@ -62,6 +65,10 @@ struct GreenLightYoloConfig
   bool allow_yolo_only = true;                           // HSV 完全丢失时允许只用 YOLO 结果
   bool reject_unconfirmed = false;                       // 用 YOLO 否决 HSV 误检（默认关，怕误杀）
   double reject_score = 0.30;                            // HSV 自身分数低于此值才允许被否决
+  // YOLO 这一帧确实确认到了灯（至少一个框达到 add_conf）时，
+  // 剔除它身边没框的 HSV 候选——远距倒影/反光就靠这条清掉。
+  // 只在 YOLO「看到了灯」时才动手，YOLO 自己没看见就不会误杀真灯。
+  bool veto_unconfirmed_when_confirmed = false;
   bool refine_center = true;                             // 框内 HSV 质心精修
   int refine_green_diff = 26;
   int refine_min_val = 55;
@@ -74,6 +81,7 @@ struct GreenLightYoloResult
   cv::Rect roi;                          // 本帧实际 ROI（原图坐标，空表示全图）
   double infer_ms = 0.0;
   int misses = 0;                        // 连续漏检计数
+  int dets_age = -1;                     // detections 距上次真实推理的帧数（-1 = 无缓存）
   std::vector<RawDetection> detections;  // 原图坐标
 };
 

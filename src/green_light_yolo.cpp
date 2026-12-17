@@ -87,6 +87,7 @@ struct GreenLightYolo::Impl
   std::vector<RawDetection> last_dets;     // 缓存上一帧推理结果
   int miss_streak = 0;
   // 最近一次确认到的绿灯位置（HSV 或 YOLO 都算），HSV 掉帧时 ROI 仍跟着灯走
+  uint64_t last_dets_frame = 0;            // 上次真实推理的帧号
   cv::Point2f last_center{0.0f, 0.0f};
   bool has_last_center = false;
   double last_lamp_side = 0.0;             // 最近一次确认的灯盘长边
@@ -115,6 +116,7 @@ GreenLightYoloConfig GreenLightYolo::load(const std::string & detector_yaml_path
   if (node["infer_every_n_frames"]) cfg.infer_every_n_frames = node["infer_every_n_frames"].as<int>();
   if (node["trigger"]) cfg.trigger = node["trigger"].as<std::string>();
   if (node["uncertain_score"]) cfg.uncertain_score = node["uncertain_score"].as<double>();
+    if (node["confirm_every_n_frames"]) cfg.confirm_every_n_frames = node["confirm_every_n_frames"].as<int>();
 
   if (const auto pre = node["preprocess"]) {
     if (pre["letterbox"]) cfg.letterbox = pre["letterbox"].as<std::string>();
@@ -149,6 +151,7 @@ GreenLightYoloConfig GreenLightYolo::load(const std::string & detector_yaml_path
     if (fus["allow_yolo_only"]) cfg.allow_yolo_only = fus["allow_yolo_only"].as<bool>();
     if (fus["reject_unconfirmed"]) cfg.reject_unconfirmed = fus["reject_unconfirmed"].as<bool>();
     if (fus["reject_score"]) cfg.reject_score = fus["reject_score"].as<double>();
+    if (fus["veto_unconfirmed_when_confirmed"]) cfg.veto_unconfirmed_when_confirmed = fus["veto_unconfirmed_when_confirmed"].as<bool>();
     if (fus["refine_center"]) cfg.refine_center = fus["refine_center"].as<bool>();
     if (fus["refine_green_diff"]) cfg.refine_green_diff = fus["refine_green_diff"].as<int>();
     if (fus["refine_min_val"]) cfg.refine_min_val = fus["refine_min_val"].as<int>();
@@ -258,16 +261,29 @@ GreenLightYoloResult GreenLightYolo::detect(
   const int n = std::max(1, cfg.infer_every_n_frames);
   bool wanted = (n <= 1) || (frame_id % static_cast<uint64_t>(n) == 0U);
 
-  // 2) 事件门控：HSV 稳的时候不花算力
+  // 2) 事件门控：HSV 稳的时候不花算力，但仍周期性复核
   if (wanted && cfg.trigger == "on_uncertain") {
     const bool uncertain = (!hsv_primary) || (hsv_primary->score < cfg.uncertain_score);
-    wanted = wanted && uncertain;
+    if (uncertain) {
+      wanted = true;                     // HSV 不确定 → 交给 YOLO 复核
+    } else {
+      // HSV 自己很确定：仍然每 confirm_every_n_frames 帧复核一次。
+      // 否则 YOLO 永不运行，倒影/反光这类 HSV 误检没人拦得住。
+      const int period = std::max(1, cfg.confirm_every_n_frames);
+      wanted = (cfg.confirm_every_n_frames > 0) &&
+               (frame_id % static_cast<uint64_t>(period) == 0U);
+    }
   }
 
   if (!wanted) {
     out.ran = false;
     out.roi = s.last_roi;
     out.detections = s.last_dets;  // 复用上一次结果，供融合判断「该处确实没有灯」
+    // 缓存结果的有效期：YOLO 不是每帧都跑，最近这次确认在几帧内仍然算数，
+    // 否则否决逻辑只在推理帧生效，倒影框会一闪一闪。
+    out.dets_age = (s.last_dets_frame > 0)
+                     ? static_cast<int>(frame_id - s.last_dets_frame)
+                     : -1;
     out.misses = s.miss_streak;
     return out;
   }
@@ -378,6 +394,7 @@ GreenLightYoloResult GreenLightYolo::detect(
   }
   out.misses = s.miss_streak;
   s.last_dets = out.detections;
+  s.last_dets_frame = frame_id;
   return out;
 }
 
@@ -394,6 +411,20 @@ std::vector<GuideLightDetection> GreenLightYolo::fuse(
   std::vector<GuideLightDetection> fused;
   fused.reserve(hsv.size() + dets.size());
 
+  // 这一帧 YOLO 是否真的确认到了灯（至少一个框达到互认置信度）。
+  // 只有确认到了才允许否决 HSV 候选，避免 YOLO 自己漏检时把真灯杀掉。
+  // 缓存结果在这几帧内仍然算数（YOLO 不是每帧都跑）
+  constexpr int kDetsValidFrames = 8;
+  const bool dets_valid = yolo_result.ran ||
+    (yolo_result.dets_age >= 0 && yolo_result.dets_age <= kDetsValidFrames);
+  const bool yolo_confirmed = [&]() {
+    if (!dets_valid) return false;
+    for (const auto & d : dets) {
+      if (d.score >= cfg.add_conf) return true;
+    }
+    return false;
+  }();
+
   // R1/R3：逐条 HSV 结果找最近的 YOLO 框
   for (auto & light : hsv) {
     int best = -1;
@@ -402,7 +433,7 @@ std::vector<GuideLightDetection> GreenLightYolo::fuse(
       kAssocMinRadiusPx,
       static_cast<float>(kAssocSideGain * std::max(light.bbox.width, light.bbox.height)));
 
-    if (yolo_result.ran) {
+    if (dets_valid) {
       for (size_t i = 0; i < dets.size(); ++i) {
         const auto & d = dets[i];
         const cv::Point2f c(d.box.x + d.box.width * 0.5f, d.box.y + d.box.height * 0.5f);
@@ -435,14 +466,19 @@ std::vector<GuideLightDetection> GreenLightYolo::fuse(
     }
 
     // R3：YOLO 跑了、该处没有任何框、且 HSV 自己分数也低 → 判为干扰（默认关闭）
-    if (yolo_result.ran && cfg.reject_unconfirmed && light.score < cfg.reject_score) {
+    if (dets_valid && cfg.reject_unconfirmed && light.score < cfg.reject_score) {
+      continue;
+    }
+    // R3b：YOLO 这一帧确实看到了灯，但这个 HSV 候选身边没有它的框 →
+    //      判为倒影/反光之类的干扰（远距 24 m 的倒影就是靠这条清掉）。
+    if (cfg.veto_unconfirmed_when_confirmed && yolo_confirmed) {
       continue;
     }
     fused.push_back(std::move(light));
   }
 
   // R2：HSV 没找到但 YOLO 找到了（过曝/偏色导致 HSV 丢灯时的兜底）
-  if (cfg.allow_yolo_only && yolo_result.ran) {
+  if (cfg.allow_yolo_only && dets_valid) {
     for (size_t i = 0; i < dets.size(); ++i) {
       if (consumed[i]) continue;
       const auto & d = dets[i];

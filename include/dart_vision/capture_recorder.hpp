@@ -25,7 +25,12 @@ namespace dart_vision
 struct RecordConfig
 {
   bool enabled = true;
-  bool auto_start = false;        // false = 按 R 手动开始（本工程默认）
+  bool auto_start = false;        // 启动即开录（旧行为）
+  // 看到绿灯就自动开录；连续 stop_after_no_light_s 秒没灯就收尾；
+  // 单个片段到 max_clip_seconds 秒强制切段（灯还在就立刻开下一段）。
+  bool auto_on_light = false;
+  double stop_after_no_light_s = 10.0;
+  double max_clip_seconds = 300.0;
   std::string dir = "captures";
   std::string session_tag;        // 由命令行 --tag 传入
 

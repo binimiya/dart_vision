@@ -158,6 +158,9 @@ guide_light_yolo:
   infer_every_n_frames: 3      # 最多每 3 帧推理一次（55fps 下摊薄到 ~5ms/帧）
   trigger: "on_uncertain"      # "always" 每 N 帧必跑 | "on_uncertain" HSV 缺失或低分才跑
   uncertain_score: 0.55        # HSV 自身分数低于此值视为「不确定」，交给 YOLO 复核
+  # 即使 HSV 很确定，也每 N 帧让 YOLO 复核一次（0 = 关闭）。
+  # 不设它的话 HSV 一稳定 YOLO 就永远不跑，倒影/反光没人拦。
+  confirm_every_n_frames: 15
 
   # 预处理：必须与导出时一致（Ultralytics 默认 居中 letterbox + 114 填充）
   preprocess:
@@ -202,6 +205,9 @@ guide_light_yolo:
     allow_yolo_only: true      # HSV 丢灯时允许只用 YOLO 结果兜底
     reject_unconfirmed: false  # 用 YOLO 否决 HSV 误检（默认关，怕误杀真灯）
     reject_score: 0.30         # HSV 自身分数低于此值才允许被否决
+    # YOLO 这一帧确实确认到灯时，剔除身边没有它框的 HSV 候选（清倒影/反光）。
+    # YOLO 自己没确认到灯时不动手，所以不会误杀真灯。
+    veto_unconfirmed_when_confirmed: true
     refine_center: true        # 框内 HSV 质心精修（亚像素）
     refine_green_diff: 26      # 精修用绿色判据：G - max(R,B) 下限
     refine_min_val: 55         # 精修用绿色判据：G 通道亮度下限
@@ -218,7 +224,12 @@ guide_light_yolo:
 # ------------------------------------------------------------------------------
 record:
   enabled: true
-  auto_start: false            # false = 按 'R' 手动开始（推荐）；true = 启动即录
+  auto_start: false            # 启动即开录（一般不用）
+  # 绿灯自动录制：检测到绿灯就开录，连续 10 秒没灯就收尾，单段最长 5 分钟。
+  # 灯一直亮着时到 5 分钟自动切下一段（新目录），不会出现超长单文件。
+  auto_on_light: true
+  stop_after_no_light_s: 10.0
+  max_clip_seconds: 300.0
   dir: "captures"
 
   video:

@@ -312,10 +312,9 @@ int main(int argc, char ** argv)
       }
       output.fps = smoothed_fps;
 
-      // 素材录制（按 'R' 开启后每帧写 mp4 + 索引；挖矿帧与抽帧走后台线程）
-      if (recorder.active()) {
-        recorder.on_frame(frame, output, camera->exposure_ms(), green_light_yolo.config().model_path);
-      }
+      // 素材录制：每帧都喂给 recorder，由它自己决定是否开录
+      // （auto_on_light 时看到绿灯自动开始、连续 10 秒没灯自动收尾、单段最长 5 分钟）
+      recorder.on_frame(frame, output, camera->exposure_ms(), green_light_yolo.config().model_path);
 
       // 终端实时打印双目标 Yaw 差值
       visualizer.print_terminal(output, camera->exposure_ms());

@@ -89,6 +89,11 @@ struct CaptureRecorder::Impl
   std::vector<int> jpeg_params;
 
   // ---- 累计录制额度（跨场次、跨进程持久化）----
+  // ---- 自动录制状态 ----
+  double no_light_s = 0.0;    // 连续没看到灯的秒数
+  std::chrono::steady_clock::time_point last_ts{};
+  bool has_last_ts = false;
+
   double base_total_s = 0.0;  // 本次启动之前已经录掉的秒数
   double fps_locked = 0.0;    // 本场实测并锁定的帧率（video.fps=0 时用）
   bool writer_failed = false;
@@ -324,6 +329,11 @@ RecordConfig RecordConfig::load(const std::string & detector_yaml_path)
 
   if (node["enabled"]) cfg.enabled = node["enabled"].as<bool>();
   if (node["auto_start"]) cfg.auto_start = node["auto_start"].as<bool>();
+  if (node["auto_on_light"]) cfg.auto_on_light = node["auto_on_light"].as<bool>();
+  if (node["stop_after_no_light_s"]) {
+    cfg.stop_after_no_light_s = node["stop_after_no_light_s"].as<double>();
+  }
+  if (node["max_clip_seconds"]) cfg.max_clip_seconds = node["max_clip_seconds"].as<double>();
   if (node["dir"]) cfg.dir = node["dir"].as<std::string>();
   if (node["video"]) {
     if (node["video"]["enabled"]) cfg.record_video = node["video"]["enabled"].as<bool>();
@@ -546,8 +556,51 @@ void CaptureRecorder::on_frame(
   double exposure_ms,
   const std::string & model_note)
 {
-  if (!impl_ || !impl_->active || raw_bgr.empty()) return;
+  if (!impl_ || raw_bgr.empty()) return;
   Impl & s = *impl_;
+
+  // 0) 按绿灯自动起停：
+  //    看到灯 → 开录；连续 stop_after_no_light_s 秒没灯 → 收尾；
+  //    单段到 max_clip_seconds → 切段（灯还在就马上开下一段）。
+  const double dt = [&]() {
+    const auto now = out.timestamp;
+    double d = 0.0;
+    if (s.has_last_ts) {
+      d = std::chrono::duration<double>(now - s.last_ts).count();
+    }
+    s.last_ts = now;
+    s.has_last_ts = true;
+    return std::clamp(d, 0.0, 0.5);   // 卡顿/暂停时不把时间算飞
+  }();
+  const bool has_light = out.primary_light().has_value();
+
+  if (s.cfg.auto_on_light) {
+    if (!s.active) {
+      if (has_light) {
+        if (start_session()) s.no_light_s = 0.0;
+      }
+    } else {
+      if (has_light) {
+        s.no_light_s = 0.0;
+      } else {
+        s.no_light_s += dt;
+        if (s.no_light_s >= s.cfg.stop_after_no_light_s) {
+          std::cout << "[Recorder] 已 " << std::fixed << std::setprecision(1)
+                    << s.no_light_s << " 秒没看到绿灯，自动结束本段" << std::endl;
+          s.stop_with_reason("auto_no_light");
+          return;
+        }
+      }
+      if (s.cfg.max_clip_seconds > 0.0 && s.session_seconds() >= s.cfg.max_clip_seconds) {
+        std::cout << "[Recorder] 单段已达 " << std::fixed << std::setprecision(0)
+                  << s.cfg.max_clip_seconds << " 秒，切段" << std::endl;
+        s.stop_with_reason("auto_clip_limit");
+        if (has_light && start_session()) s.no_light_s = 0.0;
+      }
+    }
+  }
+
+  if (!s.active) return;
   ++s.frame_count;
 
   if (!model_note.empty() && s.model_note.empty()) s.model_note = model_note;
