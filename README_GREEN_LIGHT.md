@@ -130,7 +130,45 @@ P-core 热降频趋势、绿灯命中率。产物在 `bench_out/<时间戳>/`。
 | 丢灯后找不回来 | 调大 `reset_after_misses` 或 `expand_factor` |
 | 中心抖动 | 调大 `fuse.refine_center` 的 `refine_min_val`（滤掉暗弱绿斑） |
 
-## 五、代码位置
+## 五、素材回传（满 30 分钟后自动取回本机）
+
+录制与收集都在小电脑上，额度满 30 分钟后由**本机主动拉取**（Windows 没装 sshd，
+小电脑推不过来；拉取只要求本机能 ssh 到小电脑）。
+
+小电脑侧（`scripts/offload.sh`，三个子命令，幂等）：
+
+| 子命令 | 作用 |
+|---|---|
+| `status` | 打印额度、待取场次数与字节数 |
+| `prepare` | 把 `captures/` 下的场次打成 `.offload.tar.gz`，输出 sha256 |
+| `cleanup --sha <hash>` | 校验 sha256 一致才删场次目录 + tar + 额度文件 |
+
+> 只认 `YYYYMMDD_HHMMSS[_tag]` 命名的场次目录，`captures/armor_debug` 这类不会被误打包或误删。
+
+本机侧（`scripts/nuc_pull.ps1`）：
+
+```powershell
+# 轮询（每 60 秒），打到额度就拉回、校验、删远端、清零额度
+powershell -ExecutionPolicy Bypass -File scripts\nuc_pull.ps1 -Loop
+
+# 单次；-Force 忽略额度直接取
+powershell -ExecutionPolicy Bypass -File scripts\nuc_pull.ps1 -Force
+```
+
+候选地址默认 `192.168.10.2`（网线）→ `192.168.1.135` → `192.168.1.235`（Wi-Fi），
+用第一个能 ssh 通的；全都连不上就什么都不做，素材留在小电脑上，下次再试。
+
+行为对照你的要求：
+
+| 情况 | 结果 |
+|---|---|
+| 没连上本机 | 不动库存，小电脑因为额度已满也开不了新录制 |
+| 连上且额度满 | 拉回本机 → 校验 sha256 → 删远端素材 → 清零额度 → 允许下次录制 |
+| 连上但额度未满 | 继续留在小电脑上录制 |
+
+落盘位置默认 `D:\work\rm飞镖\dart_captures\<时间戳>\<场次目录>`，日志写 `sync.log`。
+
+## 六、代码位置
 
 | 文件 | 作用 |
 |---|---|
@@ -140,13 +178,13 @@ P-core 热降频趋势、绿灯命中率。产物在 `bench_out/<时间戳>/`。
 | `include/dart_vision/types.hpp` | `LightSource`（hsv/yolo/hybrid）、`yolo_score` |
 | `tools/yolo_probe.cpp` | 单独跑模型、看输出与耗时（已有工具） |
 
-## 六、已知限制
+## 七、已知限制
 
 - 模型训练域是**低曝光暗光**（V≈25）。白天/强光下未验证，可能失效。
 - 24 m 处灯盘仅 8~13 px，是漏检主要来源。
 - 本仓库在本机（Windows）未编译；编译验证需在 NUC 上进行。
 
-## 七、素材录制（为下一轮训练采集）
+## 八、素材录制（为下一轮训练采集）
 
 ### 两个键，别按错
 

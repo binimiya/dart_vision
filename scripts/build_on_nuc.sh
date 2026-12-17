@@ -23,8 +23,12 @@ elif ls /opt/intel/openvino*/setupvars.sh >/dev/null 2>&1; then
   echo "    source $OV_SETUP"
   # shellcheck disable=SC1090
   source "$OV_SETUP"
+elif ls -d /usr/lib/cmake/openvino*/ >/dev/null 2>&1; then
+  OV_CMAKE_DIR=$(ls -d /usr/lib/cmake/openvino*/ | sort -r | head -1)
+  export OpenVINO_DIR="${OV_CMAKE_DIR%/}"
+  echo "    系统安装的 OpenVINO（apt/pip 的 C++ 运行时）：$OpenVINO_DIR"
 else
-  echo "⚠️  未找到 /opt/intel/openvino*/setupvars.sh"
+  echo "⚠️  未找到 OpenVINO（/opt/intel 与 /usr/lib/cmake 都没有）"
   echo "    CMake 会把 yolo_engine 编成 stub，绿灯 YOLO 与装甲板 YOLO 都不可用！"
   echo "    若 OpenVINO 装在别处：export OpenVINO_DIR=/path/to/runtime/cmake 后重跑"
 fi

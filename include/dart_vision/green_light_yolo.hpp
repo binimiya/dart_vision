@@ -59,8 +59,6 @@ struct GreenLightYoloConfig
   bool refine_center = true;                             // 框内 HSV 质心精修
   int refine_green_diff = 26;
   int refine_min_val = 55;
-
-  static GreenLightYoloConfig load(const std::string & detector_yaml_path);
 };
 
 struct GreenLightYoloResult
@@ -76,6 +74,9 @@ struct GreenLightYoloResult
 class GreenLightYolo
 {
 public:
+  // 从 detector.yaml 的 guide_light_yolo 段读取配置
+  static GreenLightYoloConfig load(const std::string & detector_yaml_path);
+
   explicit GreenLightYolo(const GreenLightYoloConfig & cfg);
   explicit GreenLightYolo(const std::string & detector_yaml_path);
   ~GreenLightYolo();

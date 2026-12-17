@@ -217,8 +217,23 @@ std::vector<std::string> split_labels(const std::string & text)
 
 bool is_raw_layout(int cols, int num_classes)
 {
-  return cols == 4 + num_classes + 8 || cols == 4 + num_classes + 12 ||
-         cols == 5 + num_classes + 8 || cols == 5 + num_classes + 12;
+  // 带关键点的装甲板模型（4/5 + nc + 8/12）
+  if (cols == 4 + num_classes + 8 || cols == 4 + num_classes + 12 ||
+      cols == 5 + num_classes + 8 || cols == 5 + num_classes + 12) {
+    return true;
+  }
+  // 纯检测模型（如绿灯 [1,5,42525]：4 box + 1 class，无关键点）
+  return cols == 4 + num_classes || cols == 5 + num_classes;
+}
+
+// 纯检测模型没有关键点：用框的四角占位，保证下游访问 keypoints 时不会读到垃圾值
+void fill_box_corner_keypoints(RawDetection & det)
+{
+  det.keypoints[0] = cv::Point2f(det.box.x, det.box.y);
+  det.keypoints[1] = cv::Point2f(det.box.x + det.box.width, det.box.y);
+  det.keypoints[2] = cv::Point2f(det.box.x + det.box.width, det.box.y + det.box.height);
+  det.keypoints[3] = cv::Point2f(det.box.x, det.box.y + det.box.height);
+  det.visibility = {{1.0f, 1.0f, 1.0f, 1.0f}};
 }
 
 cv::Rect resolve_roi(const cv::Size & size, const YoloEngineConfig & cfg)
@@ -443,14 +458,15 @@ YoloEngine::YoloEngine(const YoloEngineConfig & cfg)
     if (!impl_->info.end2end) {
       int kpt_fields = columns - 4 - nc;
       impl_->has_objectness = false;
-      if (kpt_fields != 8 && kpt_fields != 12) {
+      if (kpt_fields != 8 && kpt_fields != 12 && kpt_fields != 0) {
         kpt_fields = columns - 5 - nc;
         impl_->has_objectness = true;
       }
-      if (kpt_fields != 8 && kpt_fields != 12) {
+      // 纯检测模型（绿灯）没有关键点：kpt_fields == 0，按无关键点解码
+      if (kpt_fields != 8 && kpt_fields != 12 && kpt_fields != 0) {
         throw std::runtime_error("raw YOLO output has unsupported keypoint field count");
       }
-      impl_->kpt_stride = (kpt_fields == 12) ? 3 : 2;
+      impl_->kpt_stride = (kpt_fields == 12) ? 3 : (kpt_fields == 8 ? 2 : 0);
       impl_->has_visibility = (impl_->kpt_stride == 3);
     }
 
@@ -600,11 +616,15 @@ std::vector<RawDetection> YoloEngine::infer(const cv::Mat & bgr_img, const cv::R
       det.score = conf;
       det.class_id = cls;
       det.has_visibility = s.has_visibility;
-      for (int i = 0; i < 4; ++i) {
-        const int offset = 6 + i * s.kpt_stride;
-        det.keypoints[i].x = (at(r, offset) - pad_x) * inv_scale;
-        det.keypoints[i].y = (at(r, offset + 1) - pad_y) * inv_scale;
-        det.visibility[i] = s.has_visibility ? at(r, offset + 2) : 1.0f;
+      if (s.kpt_stride > 0) {
+        for (int i = 0; i < 4; ++i) {
+          const int offset = 6 + i * s.kpt_stride;
+          det.keypoints[i].x = (at(r, offset) - pad_x) * inv_scale;
+          det.keypoints[i].y = (at(r, offset + 1) - pad_y) * inv_scale;
+          det.visibility[i] = s.has_visibility ? at(r, offset + 2) : 1.0f;
+        }
+      } else {
+        fill_box_corner_keypoints(det);
       }
       results.push_back(det);
     }
@@ -638,11 +658,15 @@ std::vector<RawDetection> YoloEngine::infer(const cv::Mat & bgr_img, const cv::R
       det.score = conf;
       det.class_id = best_class;
       det.has_visibility = s.has_visibility;
-      for (int i = 0; i < 4; ++i) {
-        const int offset = base + cs + i * s.kpt_stride;
-        det.keypoints[i].x = (at(r, offset) - pad_x) * inv_scale;
-        det.keypoints[i].y = (at(r, offset + 1) - pad_y) * inv_scale;
-        det.visibility[i] = s.has_visibility ? at(r, offset + 2) : 1.0f;
+      if (s.kpt_stride > 0) {
+        for (int i = 0; i < 4; ++i) {
+          const int offset = base + cs + i * s.kpt_stride;
+          det.keypoints[i].x = (at(r, offset) - pad_x) * inv_scale;
+          det.keypoints[i].y = (at(r, offset + 1) - pad_y) * inv_scale;
+          det.visibility[i] = s.has_visibility ? at(r, offset + 2) : 1.0f;
+        }
+      } else {
+        fill_box_corner_keypoints(det);
       }
       results.push_back(det);
     }

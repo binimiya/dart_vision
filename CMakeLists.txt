@@ -29,6 +29,23 @@ if(NOT OpenVINO_DIR)
   endif()
 endif()
 
+# 也支持 pip 安装的 openvino（NUC 上就是这种：没有 /opt/intel，库在 /lib）
+if(NOT OpenVINO_DIR AND NOT OpenVINO_FOUND)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -c
+              "import openvino, os; print(os.path.join(os.path.dirname(openvino.__file__), 'cmake'))"
+      OUTPUT_VARIABLE _OV_PIP_CMAKE
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if(_OV_PIP_CMAKE AND EXISTS "${_OV_PIP_CMAKE}/OpenVINOConfig.cmake")
+      set(OpenVINO_DIR "${_OV_PIP_CMAKE}")
+      message(STATUS "OpenVINO (pip) at ${OpenVINO_DIR}")
+    endif()
+  endif()
+endif()
+
 find_package(OpenVINO QUIET COMPONENTS Runtime)
 if(OpenVINO_FOUND)
   message(STATUS "OpenVINO found (${OpenVINO_DIR}): ArmorDetector YOLO26 enabled")

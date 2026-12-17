@@ -647,7 +647,7 @@ void CaptureRecorder::on_frame(
   // 4) 每 N 帧抽图（默认只在检测到灯时抽，避免 30 分钟素材把磁盘塞满）
   if (s.cfg.frames_every_n > 0 && s.frame_count % s.cfg.frames_every_n == 0 &&
       s.frames_written < s.cfg.max_frames &&
-      (!s.cfg.frames_only_when_light || light != nullptr)) {
+      (!s.cfg.frames_only_when_light || light.has_value())) {
     char name[64];
     std::snprintf(name, sizeof(name), "/frames/f%06d.jpg", s.frames_written);
     s.enqueue_jpeg(s.session_dir + name, raw_bgr);
