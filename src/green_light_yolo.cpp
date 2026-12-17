@@ -297,12 +297,15 @@ GreenLightYoloResult GreenLightYolo::detect(
     double want = side_px * net_side / cfg.target_object_px * (1.0 + cfg.pad_ratio);
     want *= std::pow(cfg.expand_factor, std::min(misses, 3));
     want = std::clamp(want, static_cast<double>(cfg.min_side), static_cast<double>(cfg.max_side));
-    const double half = want * 0.5;
-    return clip_rect(cv::Rect(
-      static_cast<int>(std::lround(center.x - half)),
-      static_cast<int>(std::lround(center.y - half)),
-      static_cast<int>(std::lround(want)),
-      static_cast<int>(std::lround(want))), bgr.size());
+    const double side = std::min(want, static_cast<double>(std::min(bgr.cols, bgr.rows)));
+    const int s_px = std::max(2, static_cast<int>(std::lround(side)));
+    // 贴边时「平移窗口」而不是「裁掉一条」：否则窗口被压成长方形，灯就不在框中心了
+    // （画面底部的大灯以前就出现这种现象）。
+    int x = static_cast<int>(std::lround(center.x)) - s_px / 2;
+    int y = static_cast<int>(std::lround(center.y)) - s_px / 2;
+    x = std::clamp(x, 0, std::max(0, bgr.cols - s_px));
+    y = std::clamp(y, 0, std::max(0, bgr.rows - s_px));
+    return cv::Rect(x, y, s_px, s_px);
   };
 
   cv::Rect roi;
@@ -413,8 +416,10 @@ std::vector<GuideLightDetection> GreenLightYolo::fuse(
 
   // 这一帧 YOLO 是否真的确认到了灯（至少一个框达到互认置信度）。
   // 只有确认到了才允许否决 HSV 候选，避免 YOLO 自己漏检时把真灯杀掉。
-  // 缓存结果在这几帧内仍然算数（YOLO 不是每帧都跑）
-  constexpr int kDetsValidFrames = 8;
+  // 缓存结果在多少帧内仍然算数：必须覆盖「两次真实推理的间隔」，
+  // 否则中间那几帧没有有效确认，倒影会周期性冒出来。
+  const int kDetsValidFrames = std::max(
+    8, cfg.confirm_every_n_frames + std::max(1, cfg.infer_every_n_frames));
   const bool dets_valid = yolo_result.ran ||
     (yolo_result.dets_age >= 0 && yolo_result.dets_age <= kDetsValidFrames);
   const bool yolo_confirmed = [&]() {
@@ -426,27 +431,40 @@ std::vector<GuideLightDetection> GreenLightYolo::fuse(
   }();
 
   // R1/R3：逐条 HSV 结果找最近的 YOLO 框
-  for (auto & light : hsv) {
-    int best = -1;
-    float best_dist = std::numeric_limits<float>::max();
-    const float radius = std::max(
-      kAssocMinRadiusPx,
-      static_cast<float>(kAssocSideGain * std::max(light.bbox.width, light.bbox.height)));
-
-    if (dets_valid) {
-      for (size_t i = 0; i < dets.size(); ++i) {
-        const auto & d = dets[i];
+  // 先做一对一分配：一个 YOLO 框只能认领一个 HSV 斑。
+  // 否则灯下方紧贴的倒影会「蹭」到同一个框上被当成已确认，否决逻辑就失效了。
+  std::vector<int> det_of(hsv.size(), -1);
+  if (dets_valid) {
+    struct Pair { float dist; int li; int di; };
+    std::vector<Pair> pairs;
+    for (size_t li = 0; li < hsv.size(); ++li) {
+      const auto & light = hsv[li];
+      const float radius = std::max(
+        kAssocMinRadiusPx,
+        static_cast<float>(kAssocSideGain * std::max(light.bbox.width, light.bbox.height)));
+      for (size_t di = 0; di < dets.size(); ++di) {
+        const auto & d = dets[di];
         const cv::Point2f c(d.box.x + d.box.width * 0.5f, d.box.y + d.box.height * 0.5f);
         const float dist = static_cast<float>(cv::norm(c - light.center));
-        if (dist <= radius && dist < best_dist) {
-          best_dist = dist;
-          best = static_cast<int>(i);
-        }
+        if (dist <= radius) pairs.push_back(Pair{dist, static_cast<int>(li), static_cast<int>(di)});
       }
     }
+    // 距离近的先配对，配到就锁定（一对一），剩下的候选再走否决逻辑
+    std::sort(pairs.begin(), pairs.end(),
+      [](const Pair & a, const Pair & b) { return a.dist < b.dist; });
+    for (const auto & p : pairs) {
+      if (det_of[static_cast<size_t>(p.li)] >= 0) continue;
+      if (consumed[static_cast<size_t>(p.di)]) continue;
+      det_of[static_cast<size_t>(p.li)] = p.di;
+      consumed[static_cast<size_t>(p.di)] = true;
+    }
+  }
+
+  for (auto & light : hsv) {
+    const size_t li = static_cast<size_t>(&light - hsv.data());
+    const int best = det_of[li];
 
     if (best >= 0) {
-      consumed[static_cast<size_t>(best)] = true;
       const auto & d = dets[static_cast<size_t>(best)];
       light.yolo_score = d.score;
       if (d.score >= cfg.add_conf) {
