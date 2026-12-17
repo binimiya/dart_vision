@@ -33,6 +33,14 @@ struct GuideLightConfig
   double min_solidity = 0.70;
   double max_aspect_ratio = 2.0;
 
+  // 粗定位降采样：>1 时先在 1/downscale 图上做通道差分/阈值/形态学与轮廓，
+  // 再把框乘回去、在全分辨率图上取亮度加权质心（中心精度不丢）。
+  // 面积类阈值仍按原图像素理解，内部会换算；形态学核按比例缩小。
+  // 只有当上一帧确认过的灯盘长边 >= small_lamp_px 时才用降采样，
+  // 小灯（远距）自动走全分辨率；一帧都没找到时也会回退全分辨率重试。
+  int downscale = 1;             // 1 / 2 / 4
+  double downscale_small_lamp_px = 24.0;  // 灯盘小于它就走全分辨率
+
   // 外围暗度判据：手持灯贴在黑色设备上，轮廓外一圈接近黑；
   // 墙面/海报上的绿色反光外圈仍是绿色（亮度比明显更高），据此排除墙灯。
   bool enable_dark_surround = true;
@@ -66,6 +74,7 @@ private:
     cv::Point2f center{0.0f, 0.0f};
     uint64_t last_frame = 0;
     int hits = 0;
+    double side = 0.0;   // 上一帧确认到的灯盘长边（原图像素），用于选降采样档
   };
 
   GuideLightConfig cfg_;

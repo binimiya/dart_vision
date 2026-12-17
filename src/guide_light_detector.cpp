@@ -49,6 +49,8 @@ GuideLightConfig GuideLightDetector::load_config(const std::string & detector_ya
     if (n["track_min_hits"]) cfg.track_min_hits = n["track_min_hits"].as<int>();
     if (n["track_max_gap"]) cfg.track_max_gap = n["track_max_gap"].as<int>();
     if (n["track_max_dist_px"]) cfg.track_max_dist_px = n["track_max_dist_px"].as<double>();
+    if (n["downscale"]) cfg.downscale = n["downscale"].as<int>();
+    if (n["downscale_small_lamp_px"]) cfg.downscale_small_lamp_px = n["downscale_small_lamp_px"].as<double>();
   }
   return cfg;
 }
@@ -68,10 +70,26 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
     return results;
   }
 
+  // 0. 粗定位在 1/ds 图上做（可回退全分辨率），输出坐标再乘回原图。
+  //    面积阈值按原图像素理解（内部按 ds² 换算），形态学核与光晕半径同步缩小。
+  auto detect_raw = [&](int ds) -> std::vector<GuideLightDetection> {
+  cv::Mat reduced;
+  if (ds > 1) {
+    cv::pyrDown(bgr_img, reduced);
+    if (ds >= 4) {
+      cv::Mat twice;
+      cv::pyrDown(reduced, twice);
+      reduced = twice;
+    }
+  }
+  const cv::Mat & img = (ds > 1 && !reduced.empty()) ? reduced : bgr_img;
+  const double area_scale = static_cast<double>(ds) * static_cast<double>(ds);
+  const auto scale_px = [ds](int v) { return std::max(1, static_cast<int>(std::lround(v / static_cast<double>(ds)))); };
+
   // 1. 分离 BGR 通道：RM 飞镖引导灯偏青绿 (~510-525nm)，B 与 G 往往接近而 R 显著偏低
   //    使用 (G - R >= min_green_diff) 剔除白光/红光，用 (B - G <= max_blue_excess) 剔除纯蓝装甲板灯条
   std::vector<cv::Mat> ch(3);
-  cv::split(bgr_img, ch);
+  cv::split(img, ch);
   const cv::Mat & B = ch[0];
   const cv::Mat & G = ch[1];
   const cv::Mat & R = ch[2];
@@ -90,7 +108,7 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
   if (cfg_.enable_overexposure_fusion) {
     cv::Mat bright_core = (G >= cfg_.bright_core_thresh) & (b_minus_g <= cfg_.max_blue_excess);
 
-    const int k = make_odd_positive(cfg_.halo_dilate_px * 2 + 1);
+    const int k = make_odd_positive(scale_px(cfg_.halo_dilate_px) * 2 + 1);
     cv::Mat green_halo;
     if (k > 1) {
       cv::Mat halo_kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k, k));
@@ -106,11 +124,11 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
   }
 
   // 3. 形态学滤波：闭运算填补过曝内核空洞，开运算去除孤立噪点
-  if (int close_k = make_odd_positive(cfg_.morph_close_size); close_k > 1) {
+  if (int close_k = make_odd_positive(scale_px(cfg_.morph_close_size)); close_k > 1) {
     cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(close_k, close_k));
     cv::morphologyEx(candidate_mask, candidate_mask, cv::MORPH_CLOSE, kernel);
   }
-  if (int open_k = make_odd_positive(cfg_.morph_open_size); open_k > 1) {
+  if (int open_k = make_odd_positive(scale_px(cfg_.morph_open_size)); open_k > 1) {
     cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(open_k, open_k));
     cv::morphologyEx(candidate_mask, candidate_mask, cv::MORPH_OPEN, kernel);
   }
@@ -118,8 +136,8 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
   last_mask_ = candidate_mask;
 
   // 4. 轮廓提取 + 几何/绿色支撑约束 + 亮度加权亚像素质心
-  const cv::Rect img_bounds(0, 0, bgr_img.cols, bgr_img.rows);
-  const int pad = std::max(3, cfg_.halo_dilate_px);
+  const cv::Rect img_bounds(0, 0, img.cols, img.rows);
+  const int pad = std::max(2, scale_px(cfg_.halo_dilate_px));
 
   auto halo_ratio_of = [&](const cv::Rect & bbox) -> double {
     cv::Rect halo_rect(bbox.x - pad, bbox.y - pad, bbox.width + 2 * pad, bbox.height + 2 * pad);
@@ -133,7 +151,7 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
   // 外环像素不足（贴近图像边缘）时返回 false，视为不可判定、不拒绝。
   auto surround_ratio_of = [&](const std::vector<cv::Point> & contour, const cv::Rect & bbox,
                                double & ratio) -> bool {
-    const int ring = std::max(1, cfg_.surround_ring_px);
+    const int ring = std::max(1, scale_px(cfg_.surround_ring_px));
     cv::Rect roi(bbox.x - ring - 2, bbox.y - ring - 2,
                  bbox.width + 2 * ring + 4, bbox.height + 2 * ring + 4);
     roi &= img_bounds;
@@ -154,7 +172,7 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
     cv::bitwise_not(roi_mask, inv_mask);
     cv::Mat band;
     cv::bitwise_and(dilated, inv_mask, band);
-    if (cv::countNonZero(band) < cfg_.surround_min_pixels) return false;
+    if (cv::countNonZero(band) < std::max(4, static_cast<int>(cfg_.surround_min_pixels / area_scale))) return false;
 
     const double inside = cv::mean(G(roi), roi_mask)[0];
     const double outer = cv::mean(G(roi), band)[0];
@@ -187,7 +205,14 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
     }
 
     const double mean_g = cv::mean(G(bbox), roi_mask)[0];
-    det.bbox = bbox;
+    // bbox 当前在降采样坐标系里，输出前乘回原图
+    if (ds > 1) {
+      det.center.x *= static_cast<float>(ds);
+      det.center.y *= static_cast<float>(ds);
+      det.bbox = cv::Rect(bbox.x * ds, bbox.y * ds, bbox.width * ds, bbox.height * ds);
+    } else {
+      det.bbox = bbox;
+    }
     det.area = area;
     det.circularity = circularity;
     det.halo_green_ratio = halo_green_ratio;
@@ -233,6 +258,23 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
     detections.push_back(
       make_detection(contour, bbox, area, circularity, halo_green_ratio, std::min(1.0, circularity)));
   }
+  return detections;
+  };
+
+  // 粗定位先在降采样图上跑；一张都没找到时回退全分辨率，
+  // 保证远距小灯的能力与不降采样时完全一致（只在小灯/空场景多花一次全分辨率时间）。
+  int work_ds = std::max(1, std::min(4, cfg_.downscale));
+  if (work_ds > 1 && !tracks_.empty()) {
+    double known_side = 0.0;
+    for (const auto & t : tracks_) known_side = std::max(known_side, t.side);
+    // 已知灯盘很小（远距）时用全分辨率，保证和小灯检测能力一致
+    if (known_side > 0.0 && known_side < cfg_.downscale_small_lamp_px) work_ds = 1;
+  }
+
+  std::vector<GuideLightDetection> detections = detect_raw(work_ds);
+  if (detections.empty() && work_ds > 1) {
+    detections = detect_raw(1);   // 粗定位空手而归 → 回退全分辨率
+  }
 
   // 5. 时间一致性：同一位置连续命中 track_min_hits 帧才输出，抑制单帧误检
   ++frame_index_;
@@ -266,6 +308,7 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
       track.hits = 1;
     }
     track.center = det.center;
+    track.side = std::max(det.bbox.width, det.bbox.height);
     track.last_frame = frame_index_;
     next_tracks.push_back(track);
 

@@ -36,6 +36,11 @@ guide_light:
   max_surround_ratio: 0.48    # 外环 G 均值 / 轮廓内 G 均值 上限，超过则判为墙面反光
   surround_min_pixels: 30     # 外环有效像素下限（贴图像边缘时跳过判定）
 
+  # 粗定位降采样：1=全分辨率；2=半分辨率做阈值/形态学，坐标与面积自动换算回原图。
+  # 只有上一帧确认的灯盘 >= downscale_small_lamp_px 时才降采样；小灯（远距）和非灯场景
+  # 自动走全分辨率，一帧都没找到时还会回退全分辨率重试，所以远距能力与不降采样完全一致。
+  downscale: 2
+  downscale_small_lamp_px: 24   # 灯盘长边小于它就走全分辨率（原图像素）
   # 时间一致性：同一位置连续命中 track_min_hits 帧后才输出（抑制单帧误检）
   track_min_hits: 2
   track_max_gap: 2            # 允许连续丢失的帧数（30fps 下约 66ms）
