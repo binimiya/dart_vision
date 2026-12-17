@@ -26,19 +26,40 @@
 ROI 边长按灯盘像素尺寸反算，让网络输入里的目标始终约为 `target_object_px`（默认 30 px）：
 
 ```
-ROI 边长 = 灯盘像素边长 × 1440 / target_object_px × (1 + pad_ratio)
+ROI 边长 = 灯盘像素边长 × 模型输入边长 / target_object_px × (1 + pad_ratio)
 ```
 
-- 24 m 灯盘 ~10 px → ROI ≈ 600 px（含 25% 留边），放大 2.4 倍，灯在输入里 ~24 px
-- 15 m 灯盘 ~20 px → ROI ≈ 1200 px
-- 近景 60 px → ROI 触顶 1440 px（等于全图，不再放大）
-- 近景 60 px → ROI 1440 px（等于全图）
+- 24 m 灯盘 ~10 px → 640 模型下 ROI ≈ 266 px，灯在输入里 ~24 px
+- 15 m 灯盘 ~20 px → ROI ≈ 530 px
+- 近景 60 px → ROI 触顶 `max_side`（1440）
 
 冷启动无灯时用静态 ROI（默认 `y=360, h=720`，画面下半部）；连续漏检
 `reset_after_misses` 帧后退回静态 ROI 重找，期间每次外扩 `expand_factor` 倍。
 
 > 为什么不让 ROI 越小越好：模型是在原生尺度上训练的（灯 8~30 px）。放大过头会让目标
 > 变成 80 px，跑出训练分布，召回反而下降。`target_object_px` 就是这条红线。
+
+#### 双模态：远距走裁剪，近距走整帧
+
+640 输入模型在验证集上的实测（30 个灯，IoU≥0.3 记命中）：
+
+| 送网络的方式 | 0–12 px 小灯 | ≥80 px 大灯 | 单帧耗时（NUC） |
+|---|---|---|---|
+| 1440 方形（原方案） | 95.2% | 71.4% | 174.8 ms |
+| 640 整帧缩 | 4.8% | 100% | 44.1 ms |
+| 640 + 1:1 裁剪 | **100%** | 14.3% | 44.1 ms |
+
+结论很直白：**整帧缩到 640 会杀死远距，紧裁又会杀死近距**。所以灯盘边长
+≥ `near_lamp_px`（默认 60 px）时自动切整帧 + letterbox，否则按上面的公式裁剪：
+
+```yaml
+roi:
+  near_full_frame: true   # 大目标改整帧，避免被放大到脱离训练分布
+  near_lamp_px: 60        # 原图像素；远距 10px、15m 约 20px、近距 80px+
+```
+
+现场核对走了哪条路：`DART_GL_DEBUG=1 ./build/dart_vision ...`，每帧会打印
+`mode=crop|full|static roi=WxH dets=N ms=...`。
 
 ### 3. 融合：YOLO 管「是不是灯」，OpenCV 管「灯心在哪」
 
@@ -126,9 +147,10 @@ P-core 热降频趋势、绿灯命中率。产物在 `bench_out/<时间戳>/`。
 |---|---|
 | 远距漏检 | 调大 `target_object_px`（40~60，让 ROI 更小、放大更多），或 `decode.min_confidence` 降到 0.25 |
 | 误检绿色海报 | `fuse.reject_unconfirmed: true` + `reject_score: 0.30` |
-| 主循环掉帧 | `infer_every_n_frames` 提到 5，或 `roi.mode: "static"` |
+| 主循环掉帧 | `infer_every_n_frames` 提到 5，或改用 640 IR（单帧 44 ms → 见「双模态」） |
 | 丢灯后找不回来 | 调大 `reset_after_misses` 或 `expand_factor` |
 | 中心抖动 | 调大 `fuse.refine_center` 的 `refine_min_val`（滤掉暗弱绿斑） |
+| 近景反而漏检 | 调小 `roi.near_lamp_px`，让大灯更早切整帧；或确认 `roi.near_full_frame: true` |
 
 ## 五、素材回传（满 30 分钟后自动取回本机）
 

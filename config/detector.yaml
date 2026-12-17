@@ -166,7 +166,7 @@ guide_light_yolo:
     nms: "auto"
 
   # ROI：冷启动用静态下半屏，进入跟踪后按灯盘尺寸反算动态窗口
-  # 公式：ROI 边长 = 灯盘像素边长 × 1440 / target_object_px × (1 + pad_ratio)
+  # 公式：ROI 边长 = 灯盘像素边长 × 模型输入边长 / target_object_px × (1 + pad_ratio)
   # 用意：让网络输入里的灯稳定在 target_object_px，既提速又不脱离训练分布
   roi:
     enabled: true
@@ -181,6 +181,12 @@ guide_light_yolo:
     pad_ratio: 0.25
     expand_factor: 1.6         # 连续漏检时 ROI 外扩倍率
     reset_after_misses: 3      # 连续漏检 3 帧后退回静态 ROI 重新找
+
+    # 近距离大目标：灯盘足够大时紧裁窗口会把它放大到脱离训练分布
+    # （640 模型实测：≥80px 的灯在 1:1 裁剪下召回仅 14.3%，整帧反而 100%）
+    # 超过 near_lamp_px 就改用整帧 + letterbox 推理。
+    near_full_frame: true
+    near_lamp_px: 60           # 单位=原图像素；远距 10px、15m 约 20px、近距 80px+
 
   # 融合规则
   fuse:

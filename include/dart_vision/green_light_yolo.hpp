@@ -51,6 +51,12 @@ struct GreenLightYoloConfig
   double expand_factor = 1.6;                            // 丢帧时 ROI 外扩倍率
   int reset_after_misses = 3;                            // 连续漏检多少帧后回退静态 ROI
 
+  // 近距离大目标：灯盘大到一定程度后，紧裁窗口会把目标放大到脱离训练分布
+  // （640 模型实测 ≥80 px 时，1:1 裁剪召回 14.3%，整帧反而 100%），
+  // 所以这里切回整帧推理，用 letterbox 保持宽高比。
+  bool near_full_frame = true;                           // 大目标时整帧推理
+  double near_lamp_px = 60.0;                            // 灯盘边长（原图像素）超过它就切整帧
+
   // 融合门限
   float add_conf = 0.50f;                                // 两路互认 / 仅 YOLO 输出所需置信度
   bool allow_yolo_only = true;                           // HSV 完全丢失时允许只用 YOLO 结果

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <utility>
@@ -131,6 +132,8 @@ GreenLightYoloConfig GreenLightYolo::load(const std::string & detector_yaml_path
     if (roi["pad_ratio"]) cfg.pad_ratio = roi["pad_ratio"].as<double>();
     if (roi["expand_factor"]) cfg.expand_factor = roi["expand_factor"].as<double>();
     if (roi["reset_after_misses"]) cfg.reset_after_misses = roi["reset_after_misses"].as<int>();
+    if (roi["near_full_frame"]) cfg.near_full_frame = roi["near_full_frame"].as<bool>();
+    if (roi["near_lamp_px"]) cfg.near_lamp_px = roi["near_lamp_px"].as<double>();
     if (roi["static_x"]) cfg.static_roi.x = roi["static_x"].as<int>();
     if (roi["static_y"]) cfg.static_roi.y = roi["static_y"].as<int>();
     if (roi["static_w"]) cfg.static_roi.width = roi["static_w"].as<int>();
@@ -160,6 +163,7 @@ GreenLightYoloConfig GreenLightYolo::load(const std::string & detector_yaml_path
   cfg.reset_after_misses = std::max(1, cfg.reset_after_misses);
   cfg.min_side = std::max(64, cfg.min_side);
   cfg.max_side = std::max(cfg.min_side, cfg.max_side);
+  cfg.near_lamp_px = std::clamp(cfg.near_lamp_px, 8.0, 4000.0);
   cfg.letterbox = (cfg.letterbox == "top_left") ? "top_left" : "center";
   cfg.nms = (cfg.nms == "none" || cfg.nms == "classwise") ? cfg.nms : "auto";
   cfg.trigger = (cfg.trigger == "always") ? "always" : "on_uncertain";
@@ -216,6 +220,7 @@ GreenLightYolo::GreenLightYolo(const GreenLightYoloConfig & cfg)
             << " conf=" << cfg.min_confidence
             << " roi=" << (cfg.roi_enabled ? cfg.roi_mode : std::string("off"))
             << " target_px=" << cfg.target_object_px
+            << " near_full>=" << (cfg.near_full_frame ? cfg.near_lamp_px : 0.0) << "px"
             << std::endl;
 }
 
@@ -265,23 +270,33 @@ GreenLightYoloResult GreenLightYolo::detect(
 
   // 3) 计算 ROI：跟踪中按灯盘尺寸反算，冷启动/丢失用静态区域
   cv::Rect roi;
+  bool near_full = false;
   if (cfg.roi_enabled) {
     if (cfg.roi_mode != "dynamic" || !hsv_primary) {
       roi = clip_rect(cfg.static_roi, bgr.size());
     } else {
       const double side_px = static_cast<double>(
         std::max(hsv_primary->bbox.width, hsv_primary->bbox.height));
-      double want = side_px * 1440.0 / cfg.target_object_px * (1.0 + cfg.pad_ratio);
-      const int extra = std::min(s.miss_streak, 3);
-      want *= std::pow(cfg.expand_factor, extra);
-      want = std::clamp(want, static_cast<double>(cfg.min_side), static_cast<double>(cfg.max_side));
-      const double half = want * 0.5;
-      roi = cv::Rect(
-        static_cast<int>(std::lround(hsv_primary->center.x - half)),
-        static_cast<int>(std::lround(hsv_primary->center.y - half)),
-        static_cast<int>(std::lround(want)),
-        static_cast<int>(std::lround(want)));
-      roi = clip_rect(roi, bgr.size());
+      // 近距大目标：紧裁会把灯放大到脱离训练分布，改走整帧 + letterbox
+      if (cfg.near_full_frame && side_px >= cfg.near_lamp_px) {
+        near_full = true;
+        roi = cv::Rect();
+      } else {
+        // 注意：这里的 1440 必须换成模型实际输入边长，否则 640 模型会算错窗口
+        const double net_side = static_cast<double>(std::max(
+          1, std::min(impl_->engine->info().input_w, impl_->engine->info().input_h)));
+        double want = side_px * net_side / cfg.target_object_px * (1.0 + cfg.pad_ratio);
+        const int extra = std::min(s.miss_streak, 3);
+        want *= std::pow(cfg.expand_factor, extra);
+        want = std::clamp(want, static_cast<double>(cfg.min_side), static_cast<double>(cfg.max_side));
+        const double half = want * 0.5;
+        roi = cv::Rect(
+          static_cast<int>(std::lround(hsv_primary->center.x - half)),
+          static_cast<int>(std::lround(hsv_primary->center.y - half)),
+          static_cast<int>(std::lround(want)),
+          static_cast<int>(std::lround(want)));
+        roi = clip_rect(roi, bgr.size());
+      }
     }
     // 模型输入小于 ROI 时，放大 ROI 只会带来无意义的插值，这里不额外处理
     const int min_input = std::min(
@@ -309,6 +324,15 @@ GreenLightYoloResult GreenLightYolo::detect(
   out.roi = roi;
   out.infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
   out.detections = std::move(dets);
+
+  // 调试：DART_GL_DEBUG=1 时打印本帧走的哪条 ROI 路径，便于现场核对
+  if (const char * dbg = std::getenv("DART_GL_DEBUG"); dbg != nullptr && *dbg == '1') {
+    std::cerr << "[GreenLightYolo] frame=" << frame_id
+              << " mode=" << (near_full ? "full" : (roi.empty() ? "static" : "crop"))
+              << " roi=" << roi.width << "x" << roi.height
+              << " dets=" << out.detections.size()
+              << " ms=" << out.infer_ms << std::endl;
+  }
 
   // 5) 丢失处理：连续漏检到阈值就退回静态/全域搜索
   if (out.detections.empty()) {
