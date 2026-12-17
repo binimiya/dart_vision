@@ -175,11 +175,14 @@ guide_light_yolo:
   # 用意：让网络输入里的灯稳定在 target_object_px，既提速又不脱离训练分布
   roi:
     enabled: true
-    mode: "dynamic"            # "static" 固定区域 | "dynamic" 跟随灯心
-    static_x: 0
-    static_y: 360
-    static_w: 1440
-    static_h: 720
+    mode: "dynamic"            # "static" 固定区域 | "dynamic" 以圆灯灯心为中心裁剪
+    # 冷启动（还没见过灯）时的搜索窗：画面正中的 1080×1080。
+    # 以前是 1440×720 且整体压在画面下半部（为了连带看灯上方的装甲板），
+    # 现在只认圆灯，窗口改成以画面中心对称。
+    static_x: 180
+    static_y: 0
+    static_w: 1080
+    static_h: 1080
     target_object_px: 30       # 输入里希望灯多大（训练时灯盘 8~30px，别放太猛）
     min_side: 240
     max_side: 1440
