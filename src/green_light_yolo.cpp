@@ -86,6 +86,10 @@ struct GreenLightYolo::Impl
   cv::Rect last_roi;                       // 原图坐标，空表示全图
   std::vector<RawDetection> last_dets;     // 缓存上一帧推理结果
   int miss_streak = 0;
+  // 最近一次确认到的绿灯位置（HSV 或 YOLO 都算），HSV 掉帧时 ROI 仍跟着灯走
+  cv::Point2f last_center{0.0f, 0.0f};
+  bool has_last_center = false;
+  double last_lamp_side = 0.0;             // 最近一次确认的灯盘长边
 };
 
 GreenLightYoloConfig GreenLightYolo::load(const std::string & detector_yaml_path)
@@ -268,13 +272,29 @@ GreenLightYoloResult GreenLightYolo::detect(
     return out;
   }
 
-  // 3) 计算 ROI：跟踪中按灯盘尺寸反算，冷启动/丢失用静态区域
+  // 3) 计算 ROI：始终以绿灯为主体。窗口大小由“已知灯盘尺寸”反算，
+  //    HSV 有结果就用它的灯心/尺寸，HSV 这一帧没结果就用最近一次确认的灯心/尺寸，
+  //    两者都没有（冷启动）才退回静态区域。
+  const double net_side = static_cast<double>(std::max(
+    1, std::min(impl_->engine->info().input_w, impl_->engine->info().input_h)));
+  const auto lamp_roi = [&](cv::Point2f center, double side_px, int misses) {
+    double want = side_px * net_side / cfg.target_object_px * (1.0 + cfg.pad_ratio);
+    want *= std::pow(cfg.expand_factor, std::min(misses, 3));
+    want = std::clamp(want, static_cast<double>(cfg.min_side), static_cast<double>(cfg.max_side));
+    const double half = want * 0.5;
+    return clip_rect(cv::Rect(
+      static_cast<int>(std::lround(center.x - half)),
+      static_cast<int>(std::lround(center.y - half)),
+      static_cast<int>(std::lround(want)),
+      static_cast<int>(std::lround(want))), bgr.size());
+  };
+
   cv::Rect roi;
   bool near_full = false;
   if (cfg.roi_enabled) {
-    if (cfg.roi_mode != "dynamic" || !hsv_primary) {
+    if (cfg.roi_mode != "dynamic") {
       roi = clip_rect(cfg.static_roi, bgr.size());
-    } else {
+    } else if (hsv_primary) {
       const double side_px = static_cast<double>(
         std::max(hsv_primary->bbox.width, hsv_primary->bbox.height));
       // 近距大目标：紧裁会把灯放大到脱离训练分布，改走整帧 + letterbox
@@ -282,21 +302,14 @@ GreenLightYoloResult GreenLightYolo::detect(
         near_full = true;
         roi = cv::Rect();
       } else {
-        // 注意：这里的 1440 必须换成模型实际输入边长，否则 640 模型会算错窗口
-        const double net_side = static_cast<double>(std::max(
-          1, std::min(impl_->engine->info().input_w, impl_->engine->info().input_h)));
-        double want = side_px * net_side / cfg.target_object_px * (1.0 + cfg.pad_ratio);
-        const int extra = std::min(s.miss_streak, 3);
-        want *= std::pow(cfg.expand_factor, extra);
-        want = std::clamp(want, static_cast<double>(cfg.min_side), static_cast<double>(cfg.max_side));
-        const double half = want * 0.5;
-        roi = cv::Rect(
-          static_cast<int>(std::lround(hsv_primary->center.x - half)),
-          static_cast<int>(std::lround(hsv_primary->center.y - half)),
-          static_cast<int>(std::lround(want)),
-          static_cast<int>(std::lround(want)));
-        roi = clip_rect(roi, bgr.size());
+        roi = lamp_roi(hsv_primary->center, side_px, s.miss_streak);
       }
+    } else if (s.has_last_center && s.last_lamp_side > 0.0 &&
+               s.miss_streak < std::max(1, cfg.reset_after_misses)) {
+      // HSV 这一帧没结果：继续围着上次确认的灯裁，尺寸仍按灯盘反算（不会越滚越大）
+      roi = lamp_roi(s.last_center, s.last_lamp_side, s.miss_streak);
+    } else {
+      roi = clip_rect(cfg.static_roi, bgr.size());
     }
     // 模型输入小于 ROI 时，放大 ROI 只会带来无意义的插值，这里不额外处理
     const int min_input = std::min(
@@ -324,6 +337,23 @@ GreenLightYoloResult GreenLightYolo::detect(
   out.roi = roi;
   out.infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
   out.detections = std::move(dets);
+
+  // 记录最近一次确认到的绿灯位置：HSV 优先，其次用 YOLO 得分最高的框。
+  // 下一帧即使 HSV 没结果，ROI 也会围着这个位置裁，而不是退回整块静态区域。
+  if (hsv_primary) {
+    s.last_center = hsv_primary->center;
+    s.last_lamp_side = std::max(hsv_primary->bbox.width, hsv_primary->bbox.height);
+    s.has_last_center = true;
+  } else if (!out.detections.empty()) {
+    const RawDetection * best = &out.detections.front();
+    for (const auto & d : out.detections) {
+      if (d.score > best->score) best = &d;
+    }
+    s.last_center = cv::Point2f(best->box.x + best->box.width * 0.5f,
+                                best->box.y + best->box.height * 0.5f);
+    s.last_lamp_side = std::max<double>(best->box.width, best->box.height);
+    s.has_last_center = true;
+  }
 
   // 调试：DART_GL_DEBUG=1 时打印本帧走的哪条 ROI 路径，便于现场核对
   if (const char * dbg = std::getenv("DART_GL_DEBUG"); dbg != nullptr && *dbg == '1') {

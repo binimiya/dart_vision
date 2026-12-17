@@ -50,7 +50,7 @@ guide_light:
 # 2. 击打装甲板（OpenVINO YOLO 4角点模型）检测参数
 # ------------------------------------------------------------------------------
 armor:
-  enabled: true
+  enabled: false            # 当前只测绿灯引导，装甲板识别先关掉省 ~6 ms/帧
   model_path: "assets/yolo26.xml"
   device: "CPU"               # "CPU" | "GPU" | "AUTO"（当前 NUC GPU 驱动不可用，建议 CPU/AUTO；GPU 不可用时自动回退 CPU）
   infer_threads: 4            # CPU 推理线程数（0 表示自动；实测 4 线程最优：1440×1080 约 17.5ms，6/8 线程无明显收益）
