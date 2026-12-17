@@ -32,9 +32,9 @@ void handle_signal(int)
   g_stop_requested.store(true);
 }
 
-// 装甲板 ROI：以绿引导灯为锚点、以圆灯为中心（左右各 1 灯直径、上下各 1 灯直径）。
-// 早期版本把 ROI 整体上移到灯上方去套「引导灯上方的装甲板」，现在只以圆灯为识别目标，
-// 不再做向上偏移；灯静止时用死区 + 平滑保持 ROI 静止，灯移动时 ROI 跟随，丢灯后短暂保持再回全图。
+// 装甲板 ROI：以绿引导灯为锚点，灯心左右各 1 个灯直径（总宽 2 直径）、向上 2 个灯直径。
+// 灯静止时用死区 + 平滑保持 ROI 静止，灯移动时 ROI 跟随；丢灯后短暂保持再回到全图。
+// 注意：当前只测绿灯引导，装甲板识别已停用（armor.enabled: false），此段代码保留待用。
 constexpr float kRoiHalfWidthDiam = 1.0f;
 constexpr float kRoiHeightDiam = 2.0f;
 constexpr int kRoiHoldLostFrames = 5;
@@ -48,10 +48,9 @@ cv::Rect roi_from_light(const dart_vision::GuideLightDetection & light)
     std::max(static_cast<float>(light.bbox.width), static_cast<float>(light.bbox.height)));
   const int w = static_cast<int>(std::lround(2.0f * kRoiHalfWidthDiam * d));
   const int h = static_cast<int>(std::lround(kRoiHeightDiam * d));
-  // 以灯心为中心（原来 y 起点是 center.y - h，等于整块偏到灯上方）
   return cv::Rect(
     static_cast<int>(std::lround(light.center.x)) - w / 2,
-    static_cast<int>(std::lround(light.center.y)) - h / 2,
+    static_cast<int>(std::lround(light.center.y)) - h,
     w, h);
 }
 

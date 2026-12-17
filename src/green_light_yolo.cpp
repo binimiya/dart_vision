@@ -359,7 +359,7 @@ GreenLightYoloResult GreenLightYolo::detect(
   if (const char * dbg = std::getenv("DART_GL_DEBUG"); dbg != nullptr && *dbg == '1') {
     std::cerr << "[GreenLightYolo] frame=" << frame_id
               << " mode=" << (near_full ? "full" : (roi.empty() ? "static" : "crop"))
-              << " roi=" << roi.width << "x" << roi.height
+              << " roi=" << roi.x << "," << roi.y << " " << roi.width << "x" << roi.height
               << " dets=" << out.detections.size()
               << " ms=" << out.infer_ms << std::endl;
   }
