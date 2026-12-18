@@ -54,8 +54,20 @@
 
 ## 6. 工具
 
+判别（运行时用）：
+
 ```
 python tools/lamp_classify.py --frames <captures/.../frames>
 python tools/lamp_classify.py --video  <captures/.../video.mp4>
 python tools/lamp_classify.py --frames <dir> --save <outdir>   # 导出标注图
 ```
+
+测量（换曝光/分辨率/距离、重新标定时用）：
+
+```
+python tools/lamp_measure.py --frames <captures/.../frames> --tag 24m --out out/24m --save
+python tools/lamp_measure.py --video  <captures/.../video.mp4> --tag 15m --out out/15m --stride 2
+```
+
+`lamp_measure.py` 输出每帧 dia/bbox/面积与 min/median/max 汇总，并自动剔除
+`dia < 0.8×中位数` 的离群帧（灯灭/灯座反光）。量出的区间对照本文第 3、4 节更新阈值。
