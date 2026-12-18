@@ -41,6 +41,13 @@ struct GuideLightConfig
   int downscale = 1;             // 1 / 2 / 4
   double downscale_small_lamp_px = 24.0;  // 灯盘小于它就走全分辨率
 
+  // 软件 ROI：上一帧确认过灯之后，只在这个以灯为中心的窗口内做分割。
+  // 像素是 1:1 裁剪（不重采样），所以远距小灯的检测能力和全图完全一致，只是算量降一个数量级。
+  bool roi_follow = true;
+  double roi_pad_diam = 8.0;     // 窗口边长 = 灯盘直径 × 该倍数
+  int roi_min_side = 240;
+  int roi_max_side = 1440;
+
   // 外围暗度判据：手持灯贴在黑色设备上，轮廓外一圈接近黑；
   // 墙面/海报上的绿色反光外圈仍是绿色（亮度比明显更高），据此排除墙灯。
   bool enable_dark_surround = true;
@@ -61,6 +68,11 @@ public:
   explicit GuideLightDetector(const std::string & detector_yaml_path);
 
   std::vector<GuideLightDetection> detect(const cv::Mat & bgr_img);
+  // 只处理 roi 区域（全图坐标）；窗口内部坐标在返回前已加回 offset，
+  // 内部跟踪状态在窗口移动时会跟着平移，保证跨帧身份一致。
+  std::vector<GuideLightDetection> detect(const cv::Mat & bgr_img, cv::Rect roi);
+
+  const GuideLightConfig & config() const { return cfg_; }
 
   // 返回最近一帧的二值分割掩码（用于按 'm' 键调试阈值）
   const cv::Mat & debug_mask() const { return last_mask_; }
@@ -79,6 +91,7 @@ private:
 
   GuideLightConfig cfg_;
   cv::Mat last_mask_;
+  cv::Rect last_roi_{};          // 上一次的 ROI（全图坐标，空表示全图）
   std::vector<Track> tracks_;
   uint64_t frame_index_ = 0;
 };

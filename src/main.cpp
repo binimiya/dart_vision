@@ -200,12 +200,23 @@ int main(int argc, char ** argv)
     int roi_lost_frames = 0;
     std::vector<dart_vision::ArmorDetection> last_armors;
 
+    // HSV 软件 ROI：以上一帧确认到的灯为中心，只在该窗口内做分割。
+    // 连续丢失时窗口逐帧放大，丢太久就回退全图重新搜。
+    cv::Point2f hsv_roi_center{0.0f, 0.0f};
+    double hsv_roi_side = 0.0;
+    int hsv_miss_frames = 0;
+
     cv::Mat frame;
     dart_vision::TimePoint ts{};
 
     while (!g_stop_requested.load()) {
+      double grab_ms = 0.0;
       if (!paused) {
-        if (!camera->read(frame, ts, 1000)) {
+        const auto tg0 = dart_vision::Clock::now();
+        const bool got = camera->read(frame, ts, 1000);
+        grab_ms = std::chrono::duration<double, std::milli>(
+          dart_vision::Clock::now() - tg0).count();
+        if (!got) {
           if (cam_cfg.source == "video" && !cam_cfg.loop_video) {
             std::cout << "[Main] Video ended." << std::endl;
             break;
@@ -223,9 +234,43 @@ int main(int argc, char ** argv)
       dart_vision::FrameOutput output;
       output.frame_id = frame_id;
       output.timestamp = ts;
+      output.grab_ms = grab_ms;
 
       // 双目标独立检测，互不干扰：绿灯逐帧（轻量），装甲板 YOLO 按 infer_every_n_frames 降频
-      output.lights = light_detector.detect(frame);
+      // HSV 只在「以灯为中心」的窗口里扫：像素 1:1 裁剪，远距小灯分辨率不降，算量却掉一个数量级
+      const auto & hsv_cfg = light_detector.config();
+      cv::Rect hsv_roi;
+      if (hsv_cfg.roi_follow && hsv_roi_side > 0.0 && hsv_miss_frames < 6) {
+        double side = hsv_roi_side * hsv_cfg.roi_pad_diam *
+                      std::pow(1.5, std::min(hsv_miss_frames, 3));
+        side = std::clamp(side, static_cast<double>(hsv_cfg.roi_min_side),
+                          static_cast<double>(hsv_cfg.roi_max_side));
+        side = std::min(side, static_cast<double>(std::min(frame.cols, frame.rows)));
+        const int s_px = std::max(64, static_cast<int>(std::lround(side)));
+        int rx = static_cast<int>(std::lround(hsv_roi_center.x)) - s_px / 2;
+        int ry = static_cast<int>(std::lround(hsv_roi_center.y)) - s_px / 2;
+        rx = std::clamp(rx, 0, std::max(0, frame.cols - s_px));
+        ry = std::clamp(ry, 0, std::max(0, frame.rows - s_px));
+        hsv_roi = cv::Rect(rx, ry, s_px, s_px);
+      }
+
+      const auto th0 = dart_vision::Clock::now();
+      output.lights = light_detector.detect(frame, hsv_roi);
+      output.hsv_ms = std::chrono::duration<double, std::milli>(
+        dart_vision::Clock::now() - th0).count();
+      if (std::getenv("DART_HSV_DEBUG") != nullptr) {
+        std::fprintf(stderr, "[hsvroi] roi=%dx%d@%d,%d side=%.1f miss=%d hsv=%.1fms\n",
+          hsv_roi.width, hsv_roi.height, hsv_roi.x, hsv_roi.y,
+          hsv_roi_side, hsv_miss_frames, output.hsv_ms);
+      }
+
+      if (auto primary = output.primary_light()) {
+        hsv_roi_center = primary->center;
+        hsv_roi_side = std::max(primary->bbox.width, primary->bbox.height);
+        hsv_miss_frames = 0;
+      } else if (hsv_roi_side > 0.0) {
+        ++hsv_miss_frames;              // 丢灯 → 下一帧窗口放大，找不到就回全图
+      }
 
       // 绿灯 YOLO 分支：事件驱动触发 + 动态 ROI，只负责判断「是不是灯」，
       // 灯心坐标仍由框内 HSV 质心精修给出（详见 green_light_yolo.hpp）。
@@ -324,9 +369,15 @@ int main(int argc, char ** argv)
 
       // 屏幕可视化与按键控制
       if (visualizer.show_window()) {
+        const auto td0 = dart_vision::Clock::now();
         cv::Mat canvas = visualizer.render(
           frame, output, yaw_solver.principal_point(), camera->exposure_ms(), camera->name());
+        output.draw_ms = std::chrono::duration<double, std::milli>(
+          dart_vision::Clock::now() - td0).count();
+        const auto tsh0 = dart_vision::Clock::now();
         int key = visualizer.show(canvas, light_detector.debug_mask());
+        output.show_ms = std::chrono::duration<double, std::milli>(
+          dart_vision::Clock::now() - tsh0).count();
         if (key == 'q' || key == 'Q' || key == 27) {
           break;
         } else if (key == 's' || key == 'S') {

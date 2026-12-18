@@ -51,6 +51,10 @@ GuideLightConfig GuideLightDetector::load_config(const std::string & detector_ya
     if (n["track_max_dist_px"]) cfg.track_max_dist_px = n["track_max_dist_px"].as<double>();
     if (n["downscale"]) cfg.downscale = n["downscale"].as<int>();
     if (n["downscale_small_lamp_px"]) cfg.downscale_small_lamp_px = n["downscale_small_lamp_px"].as<double>();
+  if (n["roi_follow"]) cfg.roi_follow = n["roi_follow"].as<bool>();
+  if (n["roi_pad_diam"]) cfg.roi_pad_diam = n["roi_pad_diam"].as<double>();
+  if (n["roi_min_side"]) cfg.roi_min_side = n["roi_min_side"].as<int>();
+  if (n["roi_max_side"]) cfg.roi_max_side = n["roi_max_side"].as<int>();
   }
   return cfg;
 }
@@ -328,6 +332,52 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
   });
 
   return confirmed;
+}
+
+// 软件 ROI：只在以灯为中心的窗口里做分割。
+// 裁剪是 1:1 的（不重采样），所以远距小灯的像素分辨率与全图完全一样，
+// 只是把要扫的像素从 1440×1080 降到 240~640 见方。
+std::vector<GuideLightDetection> GuideLightDetector::detect(
+  const cv::Mat & bgr_img, cv::Rect roi)
+{
+  if (!cfg_.enabled || bgr_img.empty() || bgr_img.channels() != 3) {
+    return detect(bgr_img);
+  }
+  roi &= cv::Rect(0, 0, bgr_img.cols, bgr_img.rows);
+  if (roi.width < 64 || roi.height < 64) {
+    last_roi_ = cv::Rect();
+    return detect(bgr_img);           // ROI 退化（还没见过灯/太小）→ 全图
+  }
+
+  // 窗口移动时把已有轨迹一起平移，保证跨帧身份一致（否则会重新起一条新轨迹）
+  if (roi != last_roi_) {
+    const cv::Point d = roi.tl() - last_roi_.tl();
+    if (last_roi_.width > 0 && (d.x != 0 || d.y != 0)) {
+      for (auto & t : tracks_) {
+        t.center.x += static_cast<float>(d.x);
+        t.center.y += static_cast<float>(d.y);
+      }
+    }
+    last_roi_ = roi;
+  }
+
+  std::vector<GuideLightDetection> res = detect(bgr_img(roi));
+  const float ox = static_cast<float>(roi.x);
+  const float oy = static_cast<float>(roi.y);
+  for (auto & d : res) {
+    d.center.x += ox;
+    d.center.y += oy;
+    d.bbox.x += roi.x;
+    d.bbox.y += roi.y;
+  }
+
+  // 掩码贴回全图尺寸，'m' 键看到的仍是整画面
+  if (!last_mask_.empty() && last_mask_.size() != bgr_img.size()) {
+    cv::Mat full = cv::Mat::zeros(bgr_img.size(), last_mask_.type());
+    last_mask_.copyTo(full(roi));
+    last_mask_ = full;
+  }
+  return res;
 }
 
 }  // namespace dart_vision

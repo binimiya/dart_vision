@@ -76,7 +76,11 @@ struct FrameOutput
   uint64_t frame_id = 0;
   TimePoint timestamp{};
   double fps = 0.0;
-  double detect_ms = 0.0;
+  double detect_ms = 0.0;      // 检测总耗时（HSV + 绿灯 YOLO + 装甲板 + yaw）
+  double grab_ms = 0.0;        // 从相机取一帧
+  double hsv_ms = 0.0;         // 其中：HSV 绿灯分割
+  double draw_ms = 0.0;        // 绘制叠加层
+  double show_ms = 0.0;        // 送显（含 waitKey）
 
   std::vector<GuideLightDetection> lights; // 按评分从高到低排序，[0] 为主目标
   std::vector<ArmorDetection> armors;      // 按置信度从高到低排序，[0] 为主目标

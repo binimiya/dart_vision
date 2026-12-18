@@ -122,6 +122,11 @@ void Visualizer::print_terminal(const FrameOutput & out, double exposure_ms)
   if (exposure_ms > 0.0) {
     oss << " | exp:" << std::setprecision(2) << exposure_ms << "ms";
   }
+  // 分阶段耗时：grab(取帧) hsv(绿灯分割) draw(绘制) show(送显) —— 定位帧率到底被谁吃掉
+  oss << " | grab:" << std::setprecision(1) << out.grab_ms
+      << " hsv:" << out.hsv_ms
+      << " draw:" << out.draw_ms
+      << " show:" << out.show_ms;
   oss << "]  LIGHT: ";
 
   if (auto light = out.primary_light()) {
