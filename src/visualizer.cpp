@@ -86,6 +86,7 @@ Visualizer::Visualizer(const std::string & detector_yaml_path)
     auto n = root["display"];
     if (n["show_window"]) cfg_.show_window = n["show_window"].as<bool>();
     if (n["window_scale"]) cfg_.window_scale = n["window_scale"].as<double>();
+  if (n["display_every_n"]) cfg_.display_every_n = std::max(1, n["display_every_n"].as<int>());
     if (n["show_light_mask"]) cfg_.show_light_mask = n["show_light_mask"].as<bool>();
     if (n["terminal_print_hz"]) cfg_.terminal_print_hz = n["terminal_print_hz"].as<double>();
     if (n["save_dir"]) cfg_.save_dir = n["save_dir"].as<std::string>();
@@ -126,7 +127,9 @@ void Visualizer::print_terminal(const FrameOutput & out, double exposure_ms)
   oss << " | grab:" << std::setprecision(1) << out.grab_ms
       << " hsv:" << out.hsv_ms
       << " draw:" << out.draw_ms
-      << " show:" << out.show_ms;
+      << " show:" << out.show_ms
+      << " rec:" << out.rec_ms
+      << " y:" << out.green_yolo_ms << " a:" << out.armor_ms;
   oss << "]  LIGHT: ";
 
   if (auto light = out.primary_light()) {
@@ -262,6 +265,10 @@ cv::Mat Visualizer::render(
   if (exposure_ms > 0.0) {
     header << " | Exp: " << std::setprecision(2) << exposure_ms << " ms";
   }
+  // 分阶段耗时直接画在画面上，接物理屏时不用回终端
+  header << " | g" << std::setprecision(1) << out.grab_ms
+         << " h" << out.hsv_ms << " d" << out.draw_ms
+         << " s" << out.show_ms << " r" << out.rec_ms;
   if (recording_) {
     header << " | [REC]";
   }
@@ -312,6 +319,11 @@ cv::Mat Visualizer::render(
     cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(210, 210, 210), 1, cv::LINE_AA);
 
   return canvas;
+}
+
+int Visualizer::pump()
+{
+  return cv::waitKeyEx(1);
 }
 
 int Visualizer::show(const cv::Mat & canvas, const cv::Mat & light_mask)

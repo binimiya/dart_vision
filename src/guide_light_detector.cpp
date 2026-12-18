@@ -50,6 +50,7 @@ GuideLightConfig GuideLightDetector::load_config(const std::string & detector_ya
     if (n["track_max_gap"]) cfg.track_max_gap = n["track_max_gap"].as<int>();
     if (n["track_max_dist_px"]) cfg.track_max_dist_px = n["track_max_dist_px"].as<double>();
     if (n["downscale"]) cfg.downscale = n["downscale"].as<int>();
+  if (n["full_scan_every_n"]) cfg.full_scan_every_n = std::max(1, n["full_scan_every_n"].as<int>());
     if (n["downscale_small_lamp_px"]) cfg.downscale_small_lamp_px = n["downscale_small_lamp_px"].as<double>();
   if (n["roi_follow"]) cfg.roi_follow = n["roi_follow"].as<bool>();
   if (n["roi_pad_diam"]) cfg.roi_pad_diam = n["roi_pad_diam"].as<double>();
@@ -277,7 +278,12 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(const cv::Mat & bgr_
 
   std::vector<GuideLightDetection> detections = detect_raw(work_ds);
   if (detections.empty() && work_ds > 1) {
-    detections = detect_raw(1);   // 粗定位空手而归 → 回退全分辨率
+    // 粗定位空手而归 → 回退全分辨率。这一步很贵（1440×1080 约 18ms），
+    // 允许降频：最坏只是晚一帧发现新出现的灯，但能把搜索帧的成本摊薄。
+    const int every = std::max(1, cfg_.full_scan_every_n);
+    if (every <= 1 || (frame_index_ % static_cast<uint64_t>(every)) == 0U) {
+      detections = detect_raw(1);
+    }
   }
 
   // 5. 时间一致性：同一位置连续命中 track_min_hits 帧才输出，抑制单帧误检

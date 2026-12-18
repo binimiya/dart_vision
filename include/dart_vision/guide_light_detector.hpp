@@ -39,6 +39,7 @@ struct GuideLightConfig
   // 只有当上一帧确认过的灯盘长边 >= small_lamp_px 时才用降采样，
   // 小灯（远距）自动走全分辨率；一帧都没找到时也会回退全分辨率重试。
   int downscale = 1;             // 1 / 2 / 4
+  int full_scan_every_n = 1;     // 粗定位空手时，全分辨率兜底扫描最多每 N 帧一次（>1 省算力，检测延迟最多 1 帧）
   double downscale_small_lamp_px = 24.0;  // 灯盘小于它就走全分辨率
 
   // 软件 ROI：上一帧确认过灯之后，只在这个以灯为中心的窗口内做分割。

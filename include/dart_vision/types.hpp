@@ -81,6 +81,8 @@ struct FrameOutput
   double hsv_ms = 0.0;         // 其中：HSV 绿灯分割
   double draw_ms = 0.0;        // 绘制叠加层
   double show_ms = 0.0;        // 送显（含 waitKey）
+  double rec_ms = 0.0;         // 素材录制写盘（视频编码 + 抽帧）
+  double armor_ms = 0.0;       // 装甲板 YOLO 推理（仅在跑的那一帧）
 
   std::vector<GuideLightDetection> lights; // 按评分从高到低排序，[0] 为主目标
   std::vector<ArmorDetection> armors;      // 按置信度从高到低排序，[0] 为主目标

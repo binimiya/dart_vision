@@ -286,7 +286,10 @@ int main(int argc, char ** argv)
       const bool run_armor =
         armor_interval <= 1 || (frame_id % static_cast<uint64_t>(armor_interval) == 0U);
       if (run_armor) {
+        const auto ta0 = dart_vision::Clock::now();
         last_armors = armor_detector.detect(frame);
+        output.armor_ms = std::chrono::duration<double, std::milli>(
+          dart_vision::Clock::now() - ta0).count();
         output.armors = last_armors;
       } else {
         // 间隔帧沿用上一轮推理结果，标记 held，避免框闪烁、ROI 门控抖断
@@ -359,25 +362,35 @@ int main(int argc, char ** argv)
 
       // 素材录制：每帧都喂给 recorder，由它自己决定是否开录
       // （auto_on_light 时看到绿灯自动开始、连续 10 秒没灯自动收尾、单段最长 5 分钟）
+      const auto tr0 = dart_vision::Clock::now();
       recorder.on_frame(frame, output, camera->exposure_ms(), green_light_yolo.config().model_path);
-
-      // 终端实时打印双目标 Yaw 差值
-      visualizer.print_terminal(output, camera->exposure_ms());
+      output.rec_ms = std::chrono::duration<double, std::milli>(
+        dart_vision::Clock::now() - tr0).count();
 
       // 若手动开启了录屏，写入原始帧
       visualizer.write_record_frame(frame);
 
       // 屏幕可视化与按键控制
+      // display_every_n > 1 时只在部分帧上真正绘制/送显，其余帧只泵一次窗口事件。
+      // NoMachine 远程传输一帧 1080×810 要十几毫秒，跳帧能把这部分从处理循环里让出来。
       if (visualizer.show_window()) {
-        const auto td0 = dart_vision::Clock::now();
-        cv::Mat canvas = visualizer.render(
-          frame, output, yaw_solver.principal_point(), camera->exposure_ms(), camera->name());
-        output.draw_ms = std::chrono::duration<double, std::milli>(
-          dart_vision::Clock::now() - td0).count();
-        const auto tsh0 = dart_vision::Clock::now();
-        int key = visualizer.show(canvas, light_detector.debug_mask());
-        output.show_ms = std::chrono::duration<double, std::milli>(
-          dart_vision::Clock::now() - tsh0).count();
+        const int display_every = std::max(1, visualizer.config().display_every_n);
+        const bool display_due = (display_every <= 1) ||
+          (frame_id % static_cast<uint64_t>(display_every) == 0U);
+        int key = 0;
+        if (display_due) {
+          const auto td0 = dart_vision::Clock::now();
+          cv::Mat canvas = visualizer.render(
+            frame, output, yaw_solver.principal_point(), camera->exposure_ms(), camera->name());
+          output.draw_ms = std::chrono::duration<double, std::milli>(
+            dart_vision::Clock::now() - td0).count();
+          const auto tsh0 = dart_vision::Clock::now();
+          key = visualizer.show(canvas, light_detector.debug_mask());
+          output.show_ms = std::chrono::duration<double, std::milli>(
+            dart_vision::Clock::now() - tsh0).count();
+        } else {
+          key = visualizer.pump();
+        }
         if (key == 'q' || key == 'Q' || key == 27) {
           break;
         } else if (key == 's' || key == 'S') {
@@ -397,6 +410,9 @@ int main(int argc, char ** argv)
           std::cout << "[Main] " << (paused ? "Paused" : "Resumed") << std::endl;
         }
       }
+
+      // 终端实时打印：必须放在绘制/送显之后，否则 draw_ms / show_ms 这一帧还没算出来
+      visualizer.print_terminal(output, camera->exposure_ms());
     }
   } catch (const std::exception & e) {
     std::cerr << "[Fatal] " << e.what() << std::endl;

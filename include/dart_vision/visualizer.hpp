@@ -5,6 +5,7 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/videoio.hpp>
+#include <opencv2/highgui.hpp>
 
 #include "dart_vision/types.hpp"
 
@@ -15,6 +16,7 @@ struct DisplayConfig
 {
   bool show_window = true;
   double window_scale = 0.75;
+  int display_every_n = 1;   // 每隔几帧才真正绘制+送显（1=每帧）。NoMachine 传输很贵，降频能换回处理帧率
   bool show_light_mask = false;
   double terminal_print_hz = 10.0;
   std::string save_dir = "captures";
@@ -39,6 +41,9 @@ public:
 
   // 显示窗口并处理按键，返回按键码（若不显示窗口返回 -1）
   int show(const cv::Mat & canvas, const cv::Mat & light_mask);
+  // 只处理窗口事件、不重绘（用于跳过的显示帧）
+  int pump();
+  const DisplayConfig & config() const { return cfg_; }
 
   // 手动抓拍一帧原始图（用于后续标定或微调数据集采集）
   void save_snapshot(const cv::Mat & raw_bgr);

@@ -40,6 +40,7 @@ guide_light:
   # 只有上一帧确认的灯盘 >= downscale_small_lamp_px 时才降采样；小灯（远距）和非灯场景
   # 自动走全分辨率，一帧都没找到时还会回退全分辨率重试，所以远距能力与不降采样完全一致。
   downscale: 2
+  full_scan_every_n: 2          # 粗定位没找到时，全分辨率兜底最多每 2 帧跑一次（省一半搜索成本，延迟最多 1 帧）
   downscale_small_lamp_px: 24   # 灯盘长边小于它就走全分辨率（原图像素）
   # 时间一致性：同一位置连续命中 track_min_hits 帧后才输出（抑制单帧误检）
   track_min_hits: 2
@@ -137,7 +138,8 @@ yaw_solver:
 # ------------------------------------------------------------------------------
 display:
   show_window: true           # 是否显示 OpenCV 实时窗口
-  window_scale: 0.75          # 显示缩放比例（1440×1080 缩放到 1080×810，适配笔记本/远程桌面）
+  window_scale: 0.5           # 显示缩放比例（1440×1080 → 720×540；imshow 开销量随像素走，0.5 时送显约 7ms）
+  display_every_n: 2          # 每隔几帧才真正绘制+送显；远程桌面传一帧要十几毫秒，调 2~3 可把送显从循环里让出来
   show_light_mask: false      # 按 'm' 键可运行时实时切换显示引导灯绿色分割掩码
   terminal_print_hz: 10.0     # 终端实时打印频率（Hz）
   save_dir: "captures"        # 按 's' 手动存图、按 'r' 录屏的保存目录（绝不自动疯狂存图）
