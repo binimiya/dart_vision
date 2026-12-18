@@ -372,9 +372,16 @@ std::vector<GuideLightDetection> GuideLightDetector::detect(
   }
 
   // 掩码贴回全图尺寸，'m' 键看到的仍是整画面
+  // 上一帧的掩码要贴回整幅画面。ROI 尺寸在「整幅 <-> 裁剪」之间切换时
+  // 会和旧掩码对不上，而子矩阵在 OpenCV 里是 fixedSize，尺寸不符会直接抛异常，
+  // 所以这里按较小的那个尺寸贴，多出来的部分放弃。
   if (!last_mask_.empty() && last_mask_.size() != bgr_img.size()) {
     cv::Mat full = cv::Mat::zeros(bgr_img.size(), last_mask_.type());
-    last_mask_.copyTo(full(roi));
+    const int w = std::min(last_mask_.cols, roi.width);
+    const int h = std::min(last_mask_.rows, roi.height);
+    if (w > 0 && h > 0) {
+      last_mask_(cv::Rect(0, 0, w, h)).copyTo(full(cv::Rect(roi.x, roi.y, w, h)));
+    }
     last_mask_ = full;
   }
   return res;

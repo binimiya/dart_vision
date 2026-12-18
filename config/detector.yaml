@@ -241,9 +241,9 @@ record:
     # 体积估算：720x540 @27fps，约 12~20 MB/分钟 → 30 分钟 ≈ 400~600 MB
 
   frames:
-    every_n: 3                 # 每 3 帧抽一张原图；0 = 关闭
+    every_n: 10                # 每 10 帧抽一张原图（46fps 下约 4.6 张/秒，够标注用）；0 = 关闭
     only_when_light: true      # 只在检测到灯时抽帧，避免 30 分钟素材撑爆磁盘
-    jpeg_quality: 92
+    jpeg_quality: 88
     max: 1200                  # frames/ 上限
 
   # 挖矿规则：只存「模型不会的」帧，避免标注量爆炸
@@ -259,7 +259,7 @@ record:
   limits:
     max_mb: 2500               # 单场次总大小上限（MB）：30 分钟 mp4 + 图片约 1 GB，留足余量
     min_free_mb: 2048          # 剩余磁盘低于此值自动停录
-    queue_max: 12              # 后台写盘队列长度（满则丢，绝不阻塞主循环）
+    queue_max: 48              # 后台写盘队列长度（满则丢，绝不阻塞主循环）
     async_write: true          # false = 同步落盘（调试用，会掉帧）
     # 累计录制时长上限（分钟）：跨场次、跨进程持久化，记在 captures/.record_budget_seconds
     # 到上限后按 'R' 会提示「已达累计上限」并拒绝开始；清零用 --reset-budget

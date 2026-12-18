@@ -165,7 +165,7 @@ struct CaptureRecorder::Impl
     }
   }
 
-  void enqueue_jpeg(const std::string & path, const cv::Mat & img)
+  bool enqueue_jpeg(const std::string & path, const cv::Mat & img)
   {
     if (!cfg.async_write) {
       if (cv::imwrite(path, img, jpeg_params)) {
@@ -174,15 +174,22 @@ struct CaptureRecorder::Impl
         if (!ec) {
           bytes_written.store(bytes_written.load() + static_cast<double>(sz));
         }
+        return true;
       }
-      return;
+      return false;
     }
-    std::lock_guard<std::mutex> lk(mu);
-    if (static_cast<int>(queue.size()) >= cfg.queue_max) {
-      ++dropped;
-      return;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (static_cast<int>(queue.size()) >= cfg.queue_max) {
+        ++dropped;
+        return false;
+      }
+      queue.emplace_back(path, img.clone());  // 原图会被下一帧覆盖，必须拷贝
     }
-    queue.emplace_back(path, img.clone());  // 原图会被下一帧覆盖，必须拷贝
+    // 必须唤醒写盘线程：这里以前漏了 notify，线程一直睡到停止时才醒，
+    // 结果队列塞满 12 张后全部被丢弃，整场只落下十几张图。
+    cv.notify_one();
+    return true;
   }
 
   void join_worker()
@@ -703,8 +710,7 @@ void CaptureRecorder::on_frame(
       (!s.cfg.frames_only_when_light || light.has_value())) {
     char name[64];
     std::snprintf(name, sizeof(name), "/frames/f%06d.jpg", s.frames_written);
-    s.enqueue_jpeg(s.session_dir + name, raw_bgr);
-    ++s.frames_written;
+    if (s.enqueue_jpeg(s.session_dir + name, raw_bgr)) ++s.frames_written;
   }
 
   // 5) 资源守卫
