@@ -151,7 +151,7 @@ display:
 # ------------------------------------------------------------------------------
 guide_light_yolo:
   enabled: true
-  model_path: "assets/green_light640.xml"   # 640 输入：远距靠 1:1 裁剪，近距切整帧
+  model_path: "assets/green_light640_v3.xml"   # v3：倒影专项训练的权重（2026-12-18 reflection_v2）
   device: "CPU"                # "CPU" | "GPU" | "AUTO"（NUC 核显可用时改 GPU 更快）
   infer_threads: 4             # OpenVINO CPU 推理线程数，实测 4 线程最划算
   bind_big_cores: true         # Intel 混合架构绑定 P-Core
